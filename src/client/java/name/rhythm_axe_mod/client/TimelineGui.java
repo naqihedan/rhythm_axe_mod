@@ -88,8 +88,8 @@ public final class TimelineGui implements HudElement {
 	 */
 	private static volatile float pauseTarget;
 	private static boolean pauseTargetInit;
-	/** 临时诊断开关（★ 2026-11-04）：曾用于定位抽搐/卡段，**已验证完成，默认关闭**。
-	 * 需要再次排查时改 true：会每 3 秒输出一次逐帧汇总（停滞帧 / 后退 / 领先量）。 */
+	/** 临时诊断开关（★ 2026-11-04）：验证播放是否后退/卡段、暂停是否真停住、快进快退缓动。
+	 * **验证已通过，默认关闭**。需要排查时改 true：会输出逐帧汇总与 seek 识别/缓动追踪。 */
 	private static final boolean DEBUG_PAUSE = false;
 	/** 逐帧抖动统计（★ 2026-11-04 临时诊断，定位抽搐/卡段）。 */
 	private static float diagPrevStart;
@@ -103,8 +103,40 @@ public final class TimelineGui implements HudElement {
 	/** 诊断：上一帧 payload 身份 + 累计「payload 被换掉」次数（判断数据源是否在抖）。 */
 	private static int diagLastPayloadHash;
 	private static int diagPayloadSwaps;
-	/** 播放中「播放头整段跳变」的判定阈值（刻）：超过它必是快进快退/跳转，改走指数滑行 */
-	private static final float PLAYHEAD_JUMP_TICKS = 2.5f;
+	/** 缓动追踪（★ 2026-11-04）：服务端值一变就开始逐帧记录剩余差值，看几帧收敛。 */
+	private static int diagTrailSer = Integer.MIN_VALUE;
+	private static float diagTrailLeft;
+	private static int diagTrailFrames;
+	private static boolean diagTrailActive;
+	/**
+	 * 播放中「跳变」的判定阈值（刻，★ 2026-11-04 最终版）：`跳变量 = 服务端刻跳变 − 本帧预期前进量`。
+	 *
+	 * <p>**为什么不能用「显示差 err」判**：`display` 通过锚点插值恒定领先 `ser` 约 0~1 刻
+	 * （占 interl 相位），所以一次真实的 +1 刻 seek 在 err 上只表现为 `1 − 相位 ≈ 0.7 刻`，
+	 * 永远不到 1 刻 ⇒ 旧写法（`|err| > 1.0`）**永远漏判** 1 刻 seek，直接吸附（无缓动）。
+	 *
+	 * <p>改用「服务端本身的跳变量」：正常推进时 `serDelta − 本帧预期前进` 对应一次正常刻跳，
+	 * 其值在本编辑器允许的所有速度下恒 < 1.0；而 seek 在它上面**多出一整刻以上** ⇒ 超 1.0 必是 seek。
+	 * 实测：1x 60fps 正常 0.68、seek 1.68；0.25x 正常 0.88、seek 1.88。
+	 */
+	private static final float PLAYHEAD_JUMP_EXCESS_TICKS = 1.0f;
+	/**
+	 * 播放中的**缓动偏移量**（刻，★ 2026-11-04 最终版）：`display = ideal − 本值`。
+	 *
+	 * <p>机制：日常帧不变（保持 0）⇒ `display` 与 `ideal` 恒等，**零延迟**；
+	 * 一旦识别到 seek（见 {@link #PLAYHEAD_JUMP_EXCESS_TICKS}），把跳变量存进来，
+	 * 然后每帧衰减 {@link #PLAYHEAD_GLIDE} ⇒ display 从旧位置「滑」到新位置（真正的缓动）。
+	 */
+	private static float playEaseOffset;
+	/**
+	 * 上一帧的服务端播放头（刻，★ 2026-11-04 最终版）：用来算「本次跳变量」。
+	 * 与旧版不同，它**只服务于 seek 识别**，不参与日常推进（日常靠锚点插值）。
+	 */
+	private static int lastSerPlayhead = Integer.MIN_VALUE;
+	/**
+	 * 上一帧的时间戳（纳秒，★ 2026-11-04 最终版）：用来算「本帧预期前进了多少刻」。
+	 */
+	private static long lastFrameNs;
 	/**
 	 * 服务端播放头的**插值锚点**（★ 2026-11-04 晚）：`serAnchorPlayhead` = 最近一次收到的服务端值，
 	 * `serAnchorNs` = 收到它的时刻。两者配合把**阶梯值**插成**连续位置**，见 {@link #serIdealPlayhead}。
@@ -123,12 +155,16 @@ public final class TimelineGui implements HudElement {
 	/**
 	 * 暂停状态下**更换滑行目标的门槛**（刻，★ 2026-11-04）。
 	 *
-	 * <p>暂停期间服务端仍会补推 payload（点按钮 / refresh / `content_ver` 变化），
-	 * 各条 payload 的 `playhead` 可能差 ±1~2 刻。若每帧都拿它当目标，滑行方向会来回翻转 ⇒ 抽搐。
-	 * 只有差超过本值（= 真正的跳转：跳回记录点、拖播放头、快进快退）才换目标。
-	 * 取 2.5 刻：足够滤掉 payload 抖动，又能在真跳转时立即响应。
+	 * <p>暂停期间服务端仍会补推 payload（点按钮 / refresh / `content_ver` 变化）。
+	 * 若每帧都拿新 payload 的值当目标，而各条 payload 的 `playhead` 彼此有差异，滑行方向就会来回翻转。
+	 *
+	 * <p>★ 2026-11-04 由 2.5 **降到 0.5**：实测暂停静止时连续采样 12 次 `playhead`
+	 * **完全不变**（都是同一个值），根本不需要那么大的容差；而 2.5 的代价是
+	 * **点一次快进/后退 1 刻完全不响应**，得连点 3 次（累加 3 刻 > 2.5）才动一下
+	 * —— 用户实测反馈的「积攒几刻才一起动」。
+	 * 降到 0.5 后：任何 ≥ 1 刻的真实改变立即生效，同时仍能滤掉理论上的亚刻抖动。
 	 */
-	private static final float PAUSE_TARGET_UPDATE_TICKS = 2.5f;
+	private static final float PAUSE_TARGET_UPDATE_TICKS = 0.5f;
 	private static int lastSentLen;
 
 	// 16 染料色（color 1-16；混凝土默认 9、玻璃默认 6）
@@ -174,6 +210,9 @@ public final class TimelineGui implements HudElement {
 		alpha = 1f;
 		displayInitialized = false;
 		serAnchorPlayhead = Integer.MIN_VALUE;   // 重新显示时重设锚点，不沿用隐藏前的旧值
+		lastSerPlayhead = Integer.MIN_VALUE;
+		lastFrameNs = 0L;
+		playEaseOffset = 0f;
 	}
 
 	/**
@@ -349,6 +388,9 @@ public final class TimelineGui implements HudElement {
 			displayInitialized = true;
 			serAnchorPlayhead = d.playhead();
 			serAnchorNs = System.nanoTime();
+			lastSerPlayhead = d.playhead();
+			lastFrameNs = System.nanoTime();
+			playEaseOffset = 0f;
 		} else if (gamePaused) {
 			// 冻结：不推进、不回拉、不滑行（保持暂停瞬间的显示位置）
 		} else if (!d.playing()) {
@@ -370,6 +412,12 @@ public final class TimelineGui implements HudElement {
 			if (Math.abs(err) > 0.01f) {
 				displayPlayhead += err * PLAYHEAD_GLIDE;   // 缓动
 			}
+			// ★ 暂停期间保持「seek 识别 / 缓动」的状态干净：
+			//   否则恢复播放的第一帧会把「暂停期间流逝的时间」当成 expectStep，
+			//   或被暂停时的跳转残留偏移带进播放分支。
+			lastSerPlayhead = d.playhead();
+			lastFrameNs = System.nanoTime();
+			playEaseOffset = 0f;
 		} else {
 			pauseTargetInit = false;   // 播放中不使用暂停目标
 			// ★★ 2026-11-04 晚 **播放中：服务端锚点插值（anchor interpolation）**。
@@ -396,19 +444,44 @@ public final class TimelineGui implements HudElement {
 			//   每帧按真实流逝毫秒向前插值，**单刻内最多推到 锚点+1 刻就停住**。
 			//   · 服务端正常：锚点每刻刷新 ⇒ 理想位置连续匀速前进，**每帧都在动**（与帧率/tickrate 无关）。
 			//   · 服务端卡住：锚点不更新 ⇒ 理想位置停在 锚点+1 ⇒ display 停住，**不空转、不回拉**。
-			//   display 只朝 `ideal` 做收敛（两者同源，偏差天然 < 1 刻，不存在累积错位）。
+			//
+			//   ── 分支策略（★ 2026-11-04 最终版）──
+			//   核心：**用「服务端跳变量」识别 seek，而不是用「显示差」**。
+			//   原因：display 靠锚点插值恒定领先 ser 0~1 刻（相位差），一次 +1 刻的 seek
+			//   在显示差上只表现为 1−相位 ≈ 0.7 刻 ⇒ 任何「显示差阈值」都会漏判 1 刻 seek
+			//   （旧写法阈值 1.0 / 2.5 都漏），结果 1 刻 seek 变成瞬移、看不到缓动。
+			//
+			//   · 正常推进：`display = ideal`（锚点插值本身连续匀速，再收敛只会白白落后）。
+			//   · 识别到 seek：把跳变量存进 `playEaseOffset`，让它每帧衰减 0.15
+			//     ⇒ `display = ideal − playEaseOffset` 从旧位置平滑滑到新位置 = **真正的缓动**。
 			float ideal = serIdealPlayhead(d);
-			float err = ideal - displayPlayhead;
-			if (err > PLAYHEAD_JUMP_TICKS) {
-				// 快进快退 / 跳转 / seek：整段跳变（ideal 已经直接跳到新锚点）
-				displayPlayhead += err * PLAYHEAD_GLIDE;
-			} else if (err < -PLAYHEAD_JUMP_TICKS) {
-				// 整段后退（跳回记录点）：同样滑行
-				displayPlayhead += err * PLAYHEAD_GLIDE;
-			} else if (err != 0f) {
-				// 小幅追平：每帧吃掉大部分差值（时间常数约 2~3 帧，肉眼是「跟手」而非「拖尾」）
-				displayPlayhead += err * 0.5f;
+			int serNow = d.playhead();
+			float msPerTick = 60000f / Math.max(1f, d.bpm() * d.tpb() * Math.max(0.01f, d.playSpeed()));
+			float expectStep = 0f;   // 本帧「正常推进」应前进的刻数
+			if (lastFrameNs != 0L && lastSerPlayhead != Integer.MIN_VALUE) {
+				float elapsedMs = (System.nanoTime() - lastFrameNs) / 1.0e6f;
+				expectStep = elapsedMs / Math.max(1f, msPerTick);
 			}
+			if (lastSerPlayhead != Integer.MIN_VALUE) {
+				int serDelta = serNow - lastSerPlayhead;
+				float excess = serDelta - expectStep;   // 超出「正常推进」的部分
+				if (excess > PLAYHEAD_JUMP_EXCESS_TICKS || serDelta < 0) {
+					// ★ seek（前进/后退/跳回记录点）：记录要滑动的量
+					playEaseOffset = displayPlayhead - ideal;
+					if (DEBUG_PAUSE) {
+						LOGGER.info("[TimelineTrail] ▶ seek 识别 serDelta={} 预期={} 超出={} 滑行量={}",
+								serDelta, String.format("%.2f", expectStep),
+								String.format("%.2f", excess), String.format("%.3f", playEaseOffset));
+					}
+				}
+			}
+			playEaseOffset *= (1f - PLAYHEAD_GLIDE);
+			if (Math.abs(playEaseOffset) < 0.01f) {
+				playEaseOffset = 0f;   // 收敛即归零，之后恒等跟随
+			}
+			displayPlayhead = ideal + playEaseOffset;
+			lastSerPlayhead = serNow;
+			lastFrameNs = System.nanoTime();
 		}
 
 		// ── 节奏染色刻度：按时间点分段（每段用各自 tpb/bpb 画小节线；时间点存在即新小节起点） ──
@@ -445,6 +518,31 @@ public final class TimelineGui implements HudElement {
 						String.format("%.3f", displayPlayhead - d.playhead()), d.playing());
 				diagFrameCnt = 0; diagBackCount = 0; diagStallCnt = 0; diagMinFwd = 0f; diagMaxBack = 0f; diagMaxFwd = 0f;
 				diagPauseCnt = 0; diagMaxPauseDelta = 0f;
+			}
+			// ★ 缓动追踪：服务端值一变（快进/后退/跳转/记录点）就记下起始差值，
+			//   之后每帧打印「剩余差值」，直到收敛到 0.01 刻或 60 帧超时。
+			//   用来验证「1 刻跳变到底有没有缓动、几帧到位」。
+			int serNow = d.playhead();
+			if (serNow != diagTrailSer) {
+				diagTrailSer = serNow;
+				diagTrailLeft = serNow - displayPlayhead;
+				diagTrailFrames = 0;
+				diagTrailActive = Math.abs(diagTrailLeft) > 0.05f;
+				if (diagTrailActive) {
+					LOGGER.info("[TimelineTrail] ▶ 开始 ser={} 显示={} 起始差={} 刻 playing={}",
+							serNow, String.format("%.3f", displayPlayhead),
+							String.format("%.3f", diagTrailLeft), d.playing());
+				}
+			} else if (diagTrailActive) {
+				diagTrailFrames++;
+				float trailLeft = serNow - displayPlayhead;
+				LOGGER.info("[TimelineTrail]   帧{} 剩余差={} 刻 显示={}",
+						diagTrailFrames, String.format("%.4f", trailLeft),
+						String.format("%.3f", displayPlayhead));
+				if (Math.abs(trailLeft) < 0.01f || diagTrailFrames >= 60) {
+					LOGGER.info("[TimelineTrail] ■ 收敛 共 {} 帧", diagTrailFrames);
+					diagTrailActive = false;
+				}
 			}
 		}
 
