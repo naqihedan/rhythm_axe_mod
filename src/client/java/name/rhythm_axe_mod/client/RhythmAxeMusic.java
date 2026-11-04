@@ -95,8 +95,23 @@ public class RhythmAxeMusic {
      */
     private static final float ALIGN_RESET_RATIO = 0.6f;
     /**
-     * 是否保留「**居中半刻**」偏置（★ 2026-10-29 改为**默认关闭**，可在 options 计分板
-     * {@code audio_center_half_tick} 设为 1 重新启用）。
+     * **seek 死区**（音乐 ms，★ 2026-10-29 新增）：`|有效偏差| < 此值` 时**绝不 seek**。
+     *
+     * <p>为什么必须有：`seekAudioTo` 会 `stop` + `unqueueAll` + 重排，一次丢掉最多
+     * {@code BUFFER_COUNT × BUFFER_SAMPLES} 帧已排队音频（4×4096÷48000 ≈ **341ms**）。
+     * 为 3~19ms 的小偏差付这个代价，听感就是「每隔几秒快进 / 停几十毫秒」——
+     * 实测 28.8tps（每刻 35ms）下 `tol` 只有 8ms，而平滑稳态就是 6~9ms，于是几乎每 2 秒 seek 一次。
+     *
+     * <p>取值：**1/3 刻**。比人耳可辨阈值（~10ms）略宽，但远小于「重新排队」的代价；
+     * 且真实收敛到此范围后误差听不出来，没必要为它破坏播放连续性。
+     * 真正的大偏差（开局、卡顿、跳转）远超它，照旧会被修正。
+     */
+    private static final float ALIGN_SEEK_DEADZONE_TICKS = 1f / 3f;
+    /**
+     * 是否在 **1x** 下也保留「居中半刻」偏置（★ 2026-10-29 改为**默认关闭**）。
+     *
+     * <p>注意：这只是编译期常量，**没有**计分板开关；慢放（speed &lt; 0.999）时居中恒为开启，
+     * 见 {@code alignTick} / {@code startOfPlay} 里的 {@code centerBias}。
      *
      * <p>历史原因：目标是「刻边界处 delta = 0」，但那样在刻内音频会一路领先到整刻
      * （慢放时每刻真实时间被拉长 ⇒ 听感“音乐抢拍”），所以把目标整体下移半刻。
@@ -119,8 +134,30 @@ public class RhythmAxeMusic {
      * 慢放时同一段音乐内容被拉长，用固定音乐毫秒会跳得越来越久 → 用真实毫秒折算出音乐毫秒（见 alignTick）。
      */
     private static final int ALIGN_MAX_STEP_MS = 400;
-    /** 对齐后的冷却刻数（0.5s）：避免反复微调造成的可闻抖动。 */
+    /** 对齐后的冷却刻数：★ 2026-10-29 由 20 刻改为**按真实时间**算 ≥2.5s（高 tps 下 20 刻只有 0.7s，太密）。 */
     private static final int ALIGN_COOLDOWN_TICKS = 20;
+    /**
+     * **起播后的测量稳定期**（刻，★ 2026-11-04）：起播/预卷起声后的前若干刻，
+     * {@link #audibleMs()} 还没跟上真实播放位置（第一批缓冲刚排入、`AL_SAMPLE_OFFSET`
+     * 与 `playedBuffers` 尚未推进），测出的偏差必然失真。
+     *
+     * <p>实测（mobilys 28.8tps、`music_offset=516`）：起声位置每次都精确等于 `39ms`
+     * （`[MusicPreroll]` 稳定输出），但下一刻采样就报 `有效 = −25~−35ms` —— 全是测量滞后。
+     * 若不在此时拦住，对齐会拿它去做一次真 seek ⇒ 听感「开播一秒后跳一下」。
+     *
+     * <p>取 **10 刻**（28.8tps ≈ 0.35s）：足够让 `playedBuffers` 至少推进 1~2 个缓冲
+     * （缓冲 4096 帧 @48kHz ≈ 85ms/个，4 个缓冲 ≈ 341ms 才排满），又远小于
+     * {@link #ALIGN_STREAK_TICKS}（20 刻）的判定窗口，不会耽误「开局真偏」被发现。
+     */
+    private static final int ALIGN_SETTLE_TICKS = 10;
+    /**
+     * seek 冷却的**真实时间下限**（ms，★ 2026-10-29）：每次 seek 都会丢掉排队缓冲，
+     * 太频繁就是听感上的「不断快进/停顿」。实测 28.8tps 下 20 刻仅 0.7s、日志里每 2s 一次 seek。
+     * 取 2500ms：既不会让真漂移放着不管，也不会密到能听出来。
+     */
+    private static final long ALIGN_COOLDOWN_MS = 2500;
+    /** 上次实际 seek 的时刻（System.currentTimeMillis，冷却用）。 */
+    private static long lastSeekAt;
     /**
      * 偏差**上限保护**（音乐 ms，★ 2026-10-29）：`|delta|` 超过它就直接跳过对齐。
      * 实测 `/reload` 时播放头归零、音乐还在播 ⇒ delta 冒出 102981ms，若不拦会让对齐把音乐挪飞。
@@ -133,6 +170,10 @@ public class RhythmAxeMusic {
     private static final int POS_LOG_REBUCKET_MS = 25;
     /** 出窗期间 [MusicPos] 的心跳间隔（ms，★ 2026-10-29）：偏差没变化时最多这么久补一行，证明还活着。 */
     private static final long POS_LOG_HEARTBEAT_MS = 10_000;
+    /** **对齐正常时的心跳间隔**（ms，★ 2026-11-04）：窗内每 30 秒打一行 `[MusicOK]`。 */
+    private static final long OK_LOG_INTERVAL_MS = 30_000;
+    /** 上次打 `[MusicOK]` 的时刻。 */
+    private static long lastOkLogMs;
     /** 多人推送值（{@link #setPushedPlayhead}）的有效期（ms）：服务端每刻推一次，这么久没更新就当失效。 */
     private static final int PUSHED_HEAD_TTL_MS = 500;
     /** 延迟补偿上限（ms）：ping/2 超过它就不补了（避免异常 ping 值把播放头拽飞）。 */
@@ -207,8 +248,14 @@ public class RhythmAxeMusic {
 	private static int seekPlayheadMs;
 	/** {@link #effEma} 未初始化哨兵（必须声明在 effEma 之前，否则「非法前向引用」）。 */
 	private static final float EFF_EMA_UNSET = Float.NaN;
-	/** 平滑系数（每刻一次）：0.2 ⇒ 约 5 刻（0.26s）收敛。太小追不上漂移，太大压不住噪声。 */
-	private static final float EFF_EMA_ALPHA = 0.2f;
+	/**
+	 * 平滑系数（每刻一次）。噪信息来源：`audibleMs()` 与 `playheadMs()` 采样时刻相对刻边界的抖动，
+	 * 量级 = **一整刻**（19.2tps → 52ms、28.8tps → 35ms；实测同一秒两条日志相差 31ms）。
+	 * 平滑后残余噪声 ≈ 噪声 × √(α/(2−α))：α=0.2 → 0.33×噪声（28.8tps 下 ±12ms，仍会在门限附近摆），
+	 * **α=0.1 → 0.23×**（±8ms），配 {@link #ALIGN_SEEK_DEADZONE_TICKS} 的死区才稳得住。
+	 * 收敛 ~10 刻（28.8tps 0.35s），对「开局/跳转后重新对齐」仍够快。
+	 */
+	private static final float EFF_EMA_ALPHA = 0.1f;
 	/**
 	 * **有效偏差的指数平滑值**（★ 2026-10-29）。
 	 *
@@ -421,8 +468,20 @@ public class RhythmAxeMusic {
         //   ★ 判断对象是**平滑值**（effSmooth），不是单点噪声。
         //   ★★ 日志侧再加一层「粘性」：只有明显离开窗口（< resetTol × 0.5）才重置首行标记，
         //      否则平滑值在 resetTol 附近来回穿越会让 [MusicPos] 反复打「首行」——实测一局 142 条。
-        if (effSmooth >= -resetTol && effSmooth <= resetTol) {
+        //   ★★ 2026-10-29 seek 死区：`|平滑| < seekDeadzone` 时**连计数都不攒**（直接按「在窗内」处理）。
+        //      否则小偏差照样攒满 20 刻、然后为它去 seek，代价是丢 341ms 排队音频 ⇒ 听成「每隔几秒快进/停顿」。
+        int seekDeadzone = Math.max(resetTol, Math.round(tickSrcMs * ALIGN_SEEK_DEADZONE_TICKS));
+        if (effSmooth >= -seekDeadzone && effSmooth <= seekDeadzone) {
             alignStreak = 0;
+            // ★ 2026-11-04 **健康心跳**：对齐完全正常时原来一条日志都不打，用户会以为「对齐没工作」。
+            //   每 30 秒补一行 `[MusicOK]`（极低频、不影响刷屏），把当前误差暴露出来，
+            //   既能证明链路在跑，也能看到稳态精度到底是多少 ms。
+            long hb = System.currentTimeMillis();
+            if (hb - lastOkLogMs >= OK_LOG_INTERVAL_MS) {
+                lastOkLogMs = hb;
+                LOGGER.info("[MusicOK] 对齐正常 有效={}ms 平滑={}ms 残差={}ms 播放头={}ms 出声={}ms speed={}",
+                        eff, effSmooth, seekResidual, playheadMs, audible, speed);
+            }
             if (Math.abs(effSmooth) < Math.max(2, Math.round(resetTol * 0.5f))) {
                 lastPosLogEff = Integer.MIN_VALUE;   // 真正回到窗口中央：下次出窗时必定打首行
             }
@@ -457,6 +516,10 @@ public class RhythmAxeMusic {
         if (Math.abs(effSmooth - alignRefDelta) > stableDrift) {
             return; // 这段窗口内偏差还在大幅变化 → 重新取样，等它稳住再对齐
         }
+        // ★ 2026-10-29 真实时间冷却：seek 会丢掉排队缓冲，比「刻数冷却」更该按真实时间限速
+        if (now - lastSeekAt < ALIGN_COOLDOWN_MS) {
+            return;
+        }
         // ★ 朝期望位置（delta == center）挪：delta<0（音乐落后）→ 音频往前；delta>0（音乐超前）→ 音频往后。
         //   （曾写成 target = playhead + delta，那等于「挪到它现在的位置」，永远不生效。）
         int correction = effSmooth;
@@ -471,6 +534,7 @@ public class RhythmAxeMusic {
             seekPending = true;   // 下一次采样去量落点残差，避免反复 seek
             seekTargetMs = target;          // ★ 记下目标与当刻播放头，供下一次采样算「纯落点误差」
             seekPlayheadMs = playheadMs;
+            lastSeekAt = now;               // ★ 真实时间冷却计时起点（见 ALIGN_COOLDOWN_MS）
             alignCooldown = ALIGN_COOLDOWN_TICKS;
             LOGGER.info("[MusicAlign] 偏差 {}ms（播放头 {}ms / 出声 {}ms / 期望 {}ms）→ 指令挪到 {}ms（Δ{}，有效偏差 {}ms）",
                     delta, playheadMs, audible, center, target, target - audible, eff);
@@ -649,8 +713,17 @@ public class RhythmAxeMusic {
     }
 
     /**
-     * 把**音频**跳到指定源毫秒（不动播放头、不动 PCM）。用于「音乐对齐游戏」。
-     * 定位算法与 {@link #play} 一致（输出帧 = 源帧 / speed），重新排队后从新位置续播。
+     * 把**音频**跳到指定源毫秒（不动播放头、不动 PCM）。
+     *
+     * <p>★ 2026-11-04 回退「软跳」：曾尝试只改 `outPos`、不动声卡队列，想让跳转不产生空档，
+     * 但 **`outPos` 是「排队尾」而不是「出声位置」**（比出声提前约 {@code BUFFER_COUNT×}缓冲 ≈341ms），
+     * 目标点在它**后面** ⇒ 等于让队列尾部回退，接下来补的缓冲装的是刚播过的内容 ⇒ 听感是「重复」而非「前进」，
+     * 且 `audibleMs()` 一路顺着旧队列走 ⇒ 偏差恒为 −64~−71ms 永不收敛（实测软跳那次 `MusicSeek=0`、
+     * `MusicAlign=22 条`/70s）。
+     *
+     * <p>因此恢复硬跳（stop + unqueue + 从目标重排）。跳转本身有一次几毫秒的接缝，
+     * 所以**必须靠「死区 + 冷却」把频率压下去**（见 {@link #ALIGN_SEEK_DEADZONE_TICKS}、
+     * {@link #ALIGN_COOLDOWN_MS}）：正常局应当只在「开局/跳转/真漂移」时各发生一次。
      */
     private static boolean seekAudioTo(int targetMs) {
         if (pcm == null || sampleRate <= 0) {
@@ -759,23 +832,28 @@ public class RhythmAxeMusic {
         //   编辑器试听（playhead 刻）与正式游玩（time 刻，time==0 起播）用的是同一套换算，
         //   所以两种模式都能锚定；多人拿不到服务端状态（返回 -1）就用原值。
         //   偏差过大的情形（音乐与游戏播放头本就不在同一时间轴）不锚定，避免把起点拽到无关位置。
+        //
+        // ★★ 2026-11-04 **改用 idealContentMs（含相位项）**：旧写法是 `startMs = 播放头 + offsetMs`，
+        //   漏掉了「相位 × 每刻音乐」。客户端在刻末采样 ⇒ 音频本该已经多走一整刻，
+        //   所以每局起播都固定晚 1 刻（mobilys 35ms），20 刻后必被判越界 → seek 一次
+        //   ⇒ 听感就是「每次播放后约 1 秒跳顿」，反复暂停/跳回/播放时尤其难受。
+        //   现在起播落点与对齐目标用**同一套公式**，开播即对齐，不再触发那次修正。
         int liveMs = gamePlayheadMs();
         if (liveMs >= 0 && Math.abs(liveMs - startMs) <= 3000) {
-            startMs = liveMs;
-        }
-        // ★ 同步偏移也作用于起播锚点。**符号必须与 alignTick 的约定一致**：
-        //   alignTick 把「报告出声位置」拉到 `播放头 + center`（center 含 offset），
-        //   而这里的 startMs 就是「报告出声位置」的起点 ⇒ 同样要 **加** offset。
-        //   （★ 2026-09-21 修正：原来写成 `startMs - offsetMs`，方向反了 —— offset=−50 时
-        //    报告位置落在播放头**之后** 50ms，配上 OLA 固有提前量 β≈+50 就变成“听到的比播放头早 100ms”，
-        //    于是每次起播/快进快退都要等自动对齐慢慢拽回来，听感正是“音乐一直在自动调整”。）
-        //   这样「播放 / 快进快退（resync 重下 playmusic）/ 暂停→播放」都走同一条对齐好的路径。
-        // ★ globalOffsetMs（全局音乐偏移）与 syncOffsetApplied() 叠加，但符号相反：
-        //   本值语义 = 正「音乐延后」/ 负「音乐提前」（2026-10-17 与最初的「正=提前」交换）⇒ 这里要**减**。
-        // ★ mapOffsetMs（谱面音乐偏移，★ 2026-10-28）：同符号同约定，一并**减**。
-        int offsetMs = syncOffsetApplied() - globalOffsetMs - mapOffsetMs;
-        if (offsetMs != 0) {
-            startMs = startMs + offsetMs;
+            int ideal = idealContentMsAtTickEnd(liveMs);
+            // ★ 2026-11-04：**负值必须接受**（它正是「此刻还不该出声、要走预卷」的信号）。
+            //   之前写成 `if (ideal >= 0)` 会把这个信号丢掉、退回包里的原值（9ms），
+            //   结果音乐从文件 0ms 直接出声，而对齐仍按 `headMs + center`(负数) 判断
+            //   ⇒ 测出 有效 +470ms ⇒ 触发 Δ-400 的巨幅 seek（实测）。
+            if (ideal != Integer.MIN_VALUE) {
+                startMs = ideal;
+            }
+        } else {
+            // 拿不到播放头（多人未推送 / 时间轴不匹配）→ 退回旧口径：只叠加偏移，不动相位。
+            int offsetMs = syncOffsetApplied() - globalOffsetMs - mapOffsetMs;
+            if (offsetMs != 0) {
+                startMs = startMs + offsetMs;
+            }
         }
         // ★★ 预卷静音（★ 2026-10-28，配合「只有延后」的谱面音乐偏移）：
         //   startMs 变成负数 ⇒ 此刻音乐内容还没该出声（播放头还没走到「延后量」那么久）。
@@ -787,8 +865,10 @@ public class RhythmAxeMusic {
         prerollWaiting = false;
         prerollTargetHeadMs = 0;
         if (startMs < 0) {
-            // 音乐内容位置 < 0 ⇒ 播放头还没走到「总延后量」那么远。遭掩护：超过上限就放弃等待。
-            int totalDefer = -offsetMs;   // = mapOffsetMs + globalOffsetMs − syncOffsetApplied()
+            // 音乐内容位置 < 0 ⇒ 播放头还没走到「总延后量」那么远。上限保护：超过上限就放弃等待。
+            // ★ 2026-11-04：总延后量改为「与 idealContentMs 同一口径」——
+            //   起声点 = 播放头 + (相位×每刻 + 变速 − 全局 − 谱面) ⇒ 负值部分才是真正要等的延后。
+            int totalDefer = mapOffsetMs + globalOffsetMs - syncOffsetApplied();
             if (totalDefer <= PREROLL_MAX_MS) {
                 prerollWaiting = true;
                 prerollTargetHeadMs = totalDefer;
@@ -825,7 +905,8 @@ public class RhythmAxeMusic {
         finished = false;
         somethingQueued = false;
         alignStreak = 0;
-        alignCooldown = 0;   // 新一次播放：允许自动对齐从头判定
+        // ★ 2026-11-04：起播后先进稳定期（前几刻的 audibleMs() 不可信）
+        alignCooldown = ALIGN_SETTLE_TICKS;
         seekResidual = 0;    // 新一次播放：落点残差重新学
         seekPending = false;
         lastPosLogEff = Integer.MIN_VALUE;   // ★ 新一次播放：出窗日志从「首行」重新算
@@ -874,22 +955,75 @@ public class RhythmAxeMusic {
     }
 
     /**
-     * 结束预卷等待：从「音乐内容此刻应该走到哪」排入队列并开声。
+     * 结束预卷等待：从「音乐内容此刻**应该**走到哪」排入队列并开声。
      *
-     * <p>★ 不要总是从 0ms 起声：预卷只在**每客户端刻**检查一次，发现时播放头往往已越过目标
-     * 一整刻（这里实测晚了 ~85ms）。若仍从 0ms 起声，音乐就永久晚这一整段，只能靠
-     * {@link #alignTick()} 一次次 seek 拉回来（日志里 delta 在 −274/−128/−325 间揃，听感像在抽）。
-     * ⇒ 起播位置 = `播放头 − 预卷目标`（音乐源毫秒，已是同一时间轴）。
+     * <p>★ 2026-11-04 **修「每次播放后约 1 秒跳顿」**：旧实现 `startMs = headMs − prerollTargetHeadMs`
+     * 只减了谱面偏移，漏掉 **相位项**（客户端在刻末采样，音频本该已多走一整刻）。
+     * mobilys（28.8tps、每刻 35ms、`music_offset=516`）实测：起声在 4ms，理想是 `520 + (35−516) = 39ms`
+     * ⇒ 固定晚 **35ms（一整刻）** ⇒ 20 刻后必被判越界、seek 一次 ⇒ 听感就是「每次播放后约 1 秒跳一下」。
+     *
+     * <p>现在改用与 {@link #alignTick()} **完全同一套约定**的 {@link #idealContentMs}，
+     * 起播即对齐（误差 ≤ 数 ms），不再触发那次修正。反复「暂停 → 跳回 → 播放」听同一段时尤其重要。
      */
     private static void finishPreroll() {
         prerollWaiting = false;
         int startMs = 0;
         int headMs = gamePlayheadMsNoSwitch();
-        if (headMs >= 0 && prerollTargetHeadMs > 0) {
-            startMs = Math.max(0, headMs - prerollTargetHeadMs);
+        int ideal = idealContentMsAtTickEnd(headMs);
+        if (ideal != Integer.MIN_VALUE && ideal >= 0) {
+            startMs = ideal;
+        } else if (headMs >= 0 && prerollTargetHeadMs > 0) {
+            startMs = Math.max(0, headMs - prerollTargetHeadMs);   // 兜底：拿不到相位时退回旧口径
         }
         prerollTargetHeadMs = 0;
         startAtMs(startMs);
+    }
+
+    /**
+     * **音乐内容此刻应处的位置**（音乐源毫秒）= 播放头 + 期望偏置。
+     *
+     * <p>与 {@link #alignTick()} 里的 `center` **逐项相同**（相位补偿 / 变速补偿 / 全局偏移 / 谱面偏移）。
+     *
+     * @param headMs 播放头毫秒；{@code <0}（读不到）时返回 {@link Integer#MIN_VALUE}，由调用方兜底
+     * @param phase  相位（0=刻初、1=刻末）。**起播必须传 1.0**（见 {@link #idealContentMsAtTickEnd}）
+     * @return **可能为负**（表示「此刻音乐还不该出声」，应走预卷静音）；
+     *         读取失败返回 {@link Integer#MIN_VALUE}（哨兵）。
+     *         ⚠ 绝不能在这里 `Math.max(0, …)` —— 那会把「该延后」压成 0，
+     *         {@link #startWithData} 的 `if (startMs < 0)` 预卷分支就永不触发，
+     *         音乐直接从文件 0ms 出声，而对齐仍按 `headMs + center`（负数）判断
+     *         ⇒ 测出 `有效 = +451ms` ⇒ 触发 Δ-400 的巨幅 seek（2026-11-04 实测踩过）。
+     */
+    private static int idealContentMs(int headMs, float phase) {
+        if (headMs < 0) {
+            return Integer.MIN_VALUE;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null) {
+            return Integer.MIN_VALUE;
+        }
+        int tickSrcMs = (int) Math.max(1, Math.round(currentTickMs(mc) * (double) speed));
+        float centerBias = (CENTER_HALF_TICK_AT_1X || speed < 0.999f) ? 0.5f : 0f;
+        int center = Math.round((phase - centerBias) * tickSrcMs)
+                + syncOffsetApplied() - globalOffsetMs - mapOffsetMs;
+        return headMs + center;
+    }
+
+    /**
+     * 起播 / 预卷起声专用的「**刻末口径**」版本（★ 2026-11-04）。
+     *
+     * <p><b>为什么不能用当前相位</b>：`delta = 出声 − 播放头` 从起播那一刻起就**恒定**
+     * （两者同步推进：`(startMs+dt) − (H₀+dt) = startMs − H₀`），所以起播定下的偏移就是永久偏移。
+     * 而目标基准是「**刻末采样时的期望**」（`[MusicPos]` 与对齐都用刻末采样）。
+     *
+     * <p>但 `startWithData` / `finishPreroll` 都跑在客户端刻的**开头**（`tickPhase` ≈ 0），
+     * 用实际相位算会得到 `H₀ + 0×刻 − 偏移`，比正确的 `H₀ + 1×刻 − 偏移`
+     * **正好少一个刻**（mobilys 28.8tps → 35ms）⇒ 起播后 20 刻必被判越界、补一次 seek。
+     * 实测证据：起播后 `delta = −517ms` 而期望是 `−481ms`，差 **36ms ≈ 一刻**，就是它。
+     *
+     * <p>所以起播锚点固定用相位 1.0，与采样口径一致 —— 这样「开播即对齐」，不需要事后修。
+     */
+    private static int idealContentMsAtTickEnd(int headMs) {
+        return idealContentMs(headMs, 1f);
     }
 
     /** 从指定源毫秒排入首批缓冲并开声（预卷结束时用；进度条/对齐参数一并复位）。 */
@@ -914,7 +1048,8 @@ public class RhythmAxeMusic {
         AL10.alSourcePlay(source);
         playing = true;
         alignStreak = 0;
-        alignCooldown = 0;
+        // ★ 2026-11-04：起声后先进稳定期 —— 前几刻 audibleMs() 还没跟上，测出的是假偏差
+        alignCooldown = ALIGN_SETTLE_TICKS;
         seekResidual = 0;
         seekPending = false;
         lastPosLogEff = Integer.MIN_VALUE;   // ★ 预卷结束起声：出窗日志从「首行」重新算

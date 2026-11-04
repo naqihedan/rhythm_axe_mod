@@ -81,26 +81,30 @@ public class RhythmAxeMod implements ModInitializer {
 			double playheadMs = playhead == Integer.MIN_VALUE ? -1 : MusicTime.headMs(server, playhead);
 			double deltaMs = (playheadMs < 0 || payload.audibleMs() < 0)
 					? Double.NaN : payload.audibleMs() - playheadMs;
-			// 服务端侧粗粒度基线：只在「刚开始播放」（每次一行）或「偏差 > 150ms」时打印。
-			// ★ 2026-10-29 阈值 40 → 150：40ms 不到 1x 下的 1 刻（50ms），属于正常摆动；
-			//   稳态偏差停在 40~60ms 时旧阈值会一直触发 ⇒ 每秒一行 [MusicSync] 刷屏，而听感完全正常。
-			//   真正的细粒度诊断在客户端 alignTick（[MusicPos]/[MusicAlign]），阈值按刻长与播放速率缩放。
-			boolean offSync = Double.isNaN(deltaMs) || Math.abs(deltaMs) > 150;
+			// ★★ 2026-11-04 **关键**：`delta` 里天然包含「全局偏移 + 谱面偏移」要求的延后，
+			//   判异常必须扣掉它 —— 否则谱面偏移一设大（mobilys `music_offset=516`），
+			//   `delta` 常年在 −480ms 左右，`|delta| > 150` 永远成立 ⇒ **每 5 秒刷一行**，
+			//   看起来像"频繁同步"，其实完全正常（用户实际听到的是正常的）。
+			int expectDefer = MusicTime.expectedDeferMs(server);
+			double realErr = Double.isNaN(deltaMs) ? Double.NaN : deltaMs + expectDefer;
+			boolean offSync = Double.isNaN(realErr) || Math.abs(realErr) > 150;
 			if (!justStarted && !offSync) {
 				return;
 			}
 			long now = System.currentTimeMillis();
 			if (now - lastMusicPosLogMs < 5000) {
-				return; // 每 5 秒最多一行（异常时也别刷屏；客户端日志才是主战场）
+				return; // 每 5 秒最多一行（真异常时也别刷屏；客户端日志才是主战场）
 			}
 			lastMusicPosLogMs = now;
 			double mspt = server.tickRateManager().millisecondsPerTick();
-			// delta<0 ⇒ 音乐落后（画面先到）；delta>0 ⇒ 音乐超前
-			LOGGER.info("[MusicSync] {}tps(mspt={}) playhead={}t({}ms) 出声={}ms 已排队={}ms delta={}ms speed={}",
+			// delta<0 ⇒ 音乐落后（画面先到）；delta>0 ⇒ 音乐超前。期望延后 >0 ⇒ 更新
+			LOGGER.info("[MusicSync] {}tps(mspt={}) playhead={}t({}ms) 出声={}ms 已排队={}ms delta={}ms 期望延后={}ms 偏差={}ms speed={}",
 					String.format("%.1f", mspt <= 0 ? 0 : 1000.0 / mspt), String.format("%.2f", mspt),
 					playhead, playheadMs < 0 ? "n/a" : String.format("%.0f", playheadMs),
 					payload.audibleMs(), payload.queuedMs(),
-					Double.isNaN(deltaMs) ? "n/a" : String.format("%.0f", deltaMs), payload.speed());
+					Double.isNaN(deltaMs) ? "n/a" : String.format("%.0f", deltaMs),
+					expectDefer,
+					Double.isNaN(realErr) ? "n/a" : String.format("%.0f", realErr), payload.speed());
 		});
 
 		CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
