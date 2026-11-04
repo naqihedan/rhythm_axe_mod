@@ -118,6 +118,35 @@ public final class MusicTime {
 	}
 
 	/**
+	 * **「音乐本该落后播放头多少毫秒」**（★ 2026-11-04）：全局偏移 + 谱面偏移（正 = 音乐延后）。
+	 *
+	 * <p>服务端粗粒度诊断 `[MusicSync]` 需要它，否则判据永远错：测出的 `delta = 出声 − 播放头`
+	 * 本身**包含**「谱面/全局偏移要求的延后」。mobilys（`music_offset=516`）实测 `delta ≈ −480ms`，
+	 * 若直接拿 `|delta| > 150` 当异常判据，就会**每 5 秒刷一行**（看起来像"频繁 sync"，其实完全正常）。
+	 * 必须比较 `|delta + 期望延后|`（即真正的偏差）。
+	 *
+	 * <p>注意这里**不含相位项与变速补偿**（那两项是客户端侧、需要相位/速度信息）：
+	 * 服务端只做粗粒度兜底，容忍窗口本来就在百毫秒级，差一个刻无妨。
+	 */
+	public static int expectedDeferMs(MinecraftServer server) {
+		int total = 0;
+		try {
+			Objective obj = server.getScoreboard().getObjective("options");
+			if (obj != null) {
+				ReadOnlyScoreInfo info = server.getScoreboard()
+						.getPlayerScoreInfo(ScoreHolder.forNameOnly("music_offset"), obj);
+				if (info != null) {
+					total += (int) info.value();
+				}
+			}
+		} catch (Exception ignored) {
+			// 全局偏移读不到 → 按 0
+		}
+		total += mapMusicOffsetMs(server);
+		return total;
+	}
+
+	/**
 	 * 游戏播放头（刻）—— 编辑器播放头优先，其次游玩歌曲时间轴（{@code play_state.time}）；
 	 * 都没有返回 {@link Integer#MIN_VALUE}。供诊断日志用（游玩的 time 可能为负 = 音乐尚未开始）。
 	 */

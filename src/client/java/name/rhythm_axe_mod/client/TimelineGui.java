@@ -21,6 +21,9 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * 编辑器可视化时间轴（mod 版）客户端渲染。
  *
@@ -29,6 +32,7 @@ import net.minecraft.world.level.block.state.BlockState;
  * 数据来自服务端 TimelineSync 推送的 ShowPayload（最近一次缓存）。
  */
 public final class TimelineGui implements HudElement {
+	private static final Logger LOGGER = LoggerFactory.getLogger("rhythm_axe_timeline");
 	private static final ShowPayload NONE = null;
 	private static volatile ShowPayload data = NONE;
 	private static volatile boolean visible = false;
@@ -73,21 +77,58 @@ public final class TimelineGui implements HudElement {
 	//   ② 暂停中 / 播放头整段跳变（快进快退、跳转、seek）：指数插值滑行
 	private static volatile float displayPlayhead;
 	private static boolean displayInitialized;
-	/** 播放中偏差的**正常带宽**（刻）：显示位置天然领先最近一次服务端值 0~1 刻（阶梯 vs 匀速），带宽内不回拉 */
-	private static final float PLAYHEAD_DEAD_BAND = 1.2f;
+	/**
+	 * 编辑器暂停期间的**锁定目标**（刻，★ 2026-11-04）。
+	 *
+	 * <p>为什么需要：暂停时若每帧都拿「当时收到的 `d.playhead()`」当滑行目标，
+	 * 而服务端又因别的字段变化（点按钮/重绘/`content_ver` 自增）持续推新 payload，
+	 * 各条 payload 的 `playhead` 只要有 ±1 刻差异，滑行方向就会来回翻转 ⇒ 时间轴原地抽搐。
+	 * 锁一个固定目标后，暂停静止时显示位置单调收敛，绝不来回抖；
+	 * 只有播放头真的被改变（拖播放头/快进快退，差 >0.5 刻）才换目标。
+	 */
+	private static volatile float pauseTarget;
+	private static boolean pauseTargetInit;
+	/** 临时诊断开关（★ 2026-11-04）：曾用于定位抽搐/卡段，**已验证完成，默认关闭**。
+	 * 需要再次排查时改 true：会每 3 秒输出一次逐帧汇总（停滞帧 / 后退 / 领先量）。 */
+	private static final boolean DEBUG_PAUSE = false;
+	/** 逐帧抖动统计（★ 2026-11-04 临时诊断，定位抽搐/卡段）。 */
+	private static float diagPrevStart;
+	private static boolean diagHavePrev;
+	private static long diagReportMs;
+	private static int diagFrameCnt, diagBackCount, diagPauseCnt;
+	/** 停滞帧：本帧 `start` 几乎没前进（< 1e-4 刻）的帧数 —— 低 tickrate 下卡段的直接指标 */
+	private static int diagStallCnt;
+	private static float diagMinFwd;
+	private static float diagMaxBack, diagMaxFwd, diagMaxPauseDelta;
+	/** 诊断：上一帧 payload 身份 + 累计「payload 被换掉」次数（判断数据源是否在抖）。 */
+	private static int diagLastPayloadHash;
+	private static int diagPayloadSwaps;
 	/** 播放中「播放头整段跳变」的判定阈值（刻）：超过它必是快进快退/跳转，改走指数滑行 */
 	private static final float PLAYHEAD_JUMP_TICKS = 2.5f;
-	/** 超出正常带宽后的回拉系数（每帧）：只在真出问题时生效（掉帧/刻率切换/丢包），不会带来常驻的速度抖动 */
-	private static final float PLAYHEAD_PULL = 0.02f;
+	/**
+	 * 服务端播放头的**插值锚点**（★ 2026-11-04 晚）：`serAnchorPlayhead` = 最近一次收到的服务端值，
+	 * `serAnchorNs` = 收到它的时刻。两者配合把**阶梯值**插成**连续位置**，见 {@link #serIdealPlayhead}。
+	 */
+	private static int serAnchorPlayhead = Integer.MIN_VALUE;
+	private static long serAnchorNs;
+	/**
+	 * 单刻内的推进比例上限（★ 2026-11-04 晚）：插值最多推到 `锚点 + 1` 刻就停住等下一个锚点。
+	 *
+	 * <p>这就是「服务端卡住则显示冻结」的实现：锚点不更新 ⇒ 理想位置停留在 `锚点+1` ⇒ display 停住，
+	 * **既不空转也不回拉**。而服务端正常推进时锚点每刻都刷新，理想位置就连续匀速前进（帧帧都在动）。
+	 */
+	private static final float SER_ANCHOR_MAX_RATIO = 1.0f;
 	/** 暂停 / 跳变时的指数插值系数（每帧）：0.15 ≈ 110ms 内到位，跟手且不跳变 */
 	private static final float PLAYHEAD_GLIDE = 0.15f;
 	/**
-	 * ★ 单帧线性推进上限（刻，2026-09-26）：卡帧会让 {@code getGameTimeDeltaTicks()} 突增到 5~10 刻
-	 * ⇒ 一步就没超过 PLAYHEAD_JUMP_TICKS（2.5）⇒ 下一帧 |err| 直接掉进「指数滑行」分支
-	 * ⇒ 变成「大步前进 ↔ 回拉滑行」来回拉扯 = 肉眼可见的掉搐。
-	 * 正常帧 ≈0.3~1.0 刻（20~60fps），限幅只挡卡帧尖峰，不影响匀速表现。
+	 * 暂停状态下**更换滑行目标的门槛**（刻，★ 2026-11-04）。
+	 *
+	 * <p>暂停期间服务端仍会补推 payload（点按钮 / refresh / `content_ver` 变化），
+	 * 各条 payload 的 `playhead` 可能差 ±1~2 刻。若每帧都拿它当目标，滑行方向会来回翻转 ⇒ 抽搐。
+	 * 只有差超过本值（= 真正的跳转：跳回记录点、拖播放头、快进快退）才换目标。
+	 * 取 2.5 刻：足够滤掉 payload 抖动，又能在真跳转时立即响应。
 	 */
-	private static final float PLAYHEAD_MAX_STEP = 2.0f;
+	private static final float PAUSE_TARGET_UPDATE_TICKS = 2.5f;
 	private static int lastSentLen;
 
 	// 16 染料色（color 1-16；混凝土默认 9、玻璃默认 6）
@@ -132,6 +173,39 @@ public final class TimelineGui implements HudElement {
 		data = NONE;
 		alpha = 1f;
 		displayInitialized = false;
+		serAnchorPlayhead = Integer.MIN_VALUE;   // 重新显示时重设锚点，不沿用隐藏前的旧值
+	}
+
+	/**
+	 * 求**播放中的理想显示位置**（刻，★ 2026-11-04 晚）：把服务端阶梯值插成连续值。
+	 *
+	 * <p>规则：
+	 * <ol>
+	 *   <li>服务端值**变化**（前进了或跳转）→ 把 (值, 当前时刻) 记为新锚点；</li>
+	 *   <li>理想位置 = 锚点值 + 从锚点时刻起按真实毫秒流逝的刻数；</li>
+	 *   <li>单刻内**最多推到 锚点+1 刻**就停住（等下一个锚点刷新）——
+	 *       这条同时实现了「不超速」和「服务端卡住即冻结」。</li>
+	 * </ol>
+	 *
+	 * <p>于是无论 tickrate 多低（0.25x = 139ms/刻），理想位置都是在**每一帧**小幅前进，
+	 * 而不是每 139ms 跳一次；而服务端一旦停住，理想位置也就停在原地（不空转、不回拉）。
+	 */
+	private static float serIdealPlayhead(ShowPayload d) {
+		int ser = d.playhead();
+		long now = System.nanoTime();
+		if (ser != serAnchorPlayhead) {
+			// 服务端给了新值（正常 +1 / 跳转 / 跳回记录点）：重设锚点
+			serAnchorPlayhead = ser;
+			serAnchorNs = now;
+			return ser;
+		}
+		if (serAnchorNs == 0L) {
+			return ser;
+		}
+		float msPerTick = 60000f / Math.max(1f, d.bpm() * d.tpb() * Math.max(0.01f, d.playSpeed()));
+		float elapsed = (now - serAnchorNs) / 1.0e6f;
+		float ratio = Math.min(elapsed / Math.max(1f, msPerTick), SER_ANCHOR_MAX_RATIO);
+		return ser + ratio;
 	}
 
 	/** 把颜色按 f 缩放 alpha 通道（f 0~1），用于整体淡出。 */
@@ -261,29 +335,118 @@ public final class TimelineGui implements HudElement {
 		//      若继续按 ① 线性推进，就会与冻住的服务端值互相拉扯（推进 ↔ 回拉 ↔ 指数滑行）→ 看着就是抽搐。
 		//      恢复后无需特殊处理：暂停期间两边都没动，差值仍在带宽内，直接续上匀速。
 		boolean gamePaused = mc.isPaused();
+		// ★ 2026-11-04 临时诊断：记录本帧看到的 payload 与上一帧相比是否换了（定位「抽搐」到底是显示计算
+		//   抖动还是数据源抖动）。仅 DEBUG_PAUSE 时输出。
+		if (DEBUG_PAUSE) {
+			boolean payloadChanged = (diagLastPayloadHash != d.hashCode());
+			if (payloadChanged) {
+				diagPayloadSwaps++;
+				diagLastPayloadHash = d.hashCode();
+			}
+		}
 		if (!displayInitialized) {
 			displayPlayhead = d.playhead();
 			displayInitialized = true;
+			serAnchorPlayhead = d.playhead();
+			serAnchorNs = System.nanoTime();
 		} else if (gamePaused) {
 			// 冻结：不推进、不回拉、不滑行（保持暂停瞬间的显示位置）
+		} else if (!d.playing()) {
+			// ★ 2026-11-04 **编辑器暂停：恢复缓动，但目标取「稳定值」**。
+			//
+			//   历史来回：
+			//   ① 每帧读 `d.playhead()` 当目标 → 暂停期间 payload 有 ±1 刻抖动 ⇒ 左右摆。
+			//   ② 一律吸附 → 抽搐消失但**缓动没了**（用户要回来；暂停时点【跳回记录点】/拖播放头
+			//      都应该平滑滑过去，而不是瞬移）。
+			//
+			//   现在：目标只在「与上次锁定的差 > {@link #PAUSE_TARGET_UPDATE_TICKS}」时才换
+			//   （滤掉 ±1~2 刻的 payload 抖动），显示位置始终朝这个稳定目标做指数滑行 ⇒ 既有缓动又不抖。
+			float jitter = d.playhead() - pauseTarget;
+			if (!pauseTargetInit || Math.abs(jitter) > PAUSE_TARGET_UPDATE_TICKS) {
+				pauseTarget = d.playhead();   // 真跳转（跳回记录点/拖播放头）：换目标
+			}
+			pauseTargetInit = true;
+			float err = pauseTarget - displayPlayhead;
+			if (Math.abs(err) > 0.01f) {
+				displayPlayhead += err * PLAYHEAD_GLIDE;   // 缓动
+			}
 		} else {
-			float err = d.playhead() - displayPlayhead;
-			if (!d.playing() || Math.abs(err) > PLAYHEAD_JUMP_TICKS) {
+			pauseTargetInit = false;   // 播放中不使用暂停目标
+			// ★★ 2026-11-04 晚 **播放中：服务端锚点插值（anchor interpolation）**。
+			//
+			//   四代写法的演进（每代都有实测数据，改前务必读完）：
+			//
+			//   ① 「每帧 += deltaTicks + 位置反馈回拉」
+			//      → 服务端卡住时客户端继续冲，`err` 变大负数后每帧被回拉
+			//      ⇒ **先冲出去再被拽回来 = 抽搐**（实测后退 61~80 次/3s，幅度 -0.39 刻）。
+			//
+			//   ② 「服务端前进那一帧才走一步」
+			//      → 抽搐消失，但 **低 tickrate 下卡段**：
+			//        0.25x 播放 = 7.2tps = 139ms/刻，一个刻内约 8 个渲染帧，只有 1 帧动、7 帧停。
+			//
+			//   ③ 「配额 = 服务端前进量，按 deltaTicks 消费」
+			//      → 停滞帧仍有 91%（`DeltaTracker.getGameTimeDeltaTicks()` 在低 tickrate 下
+			//        绝大多数渲染帧返回 0），且配额稳态不归零 ⇒ display 恒定落后约 1.5 刻。
+			//
+			//   ④ 「真实时间推进 + 服务端阶梯值 +1 刻封顶」
+			//      → display 贴着阶梯上限走 ⇒ 又变回「每 139ms 才动一次」，停滞帧 439~614/600+。
+			//
+			//   ── 现在（⑤）──
+			//   把服务端**阶梯值**插成**连续位置**：记住「最近收到的服务端值 + 收到它的时刻」，
+			//   每帧按真实流逝毫秒向前插值，**单刻内最多推到 锚点+1 刻就停住**。
+			//   · 服务端正常：锚点每刻刷新 ⇒ 理想位置连续匀速前进，**每帧都在动**（与帧率/tickrate 无关）。
+			//   · 服务端卡住：锚点不更新 ⇒ 理想位置停在 锚点+1 ⇒ display 停住，**不空转、不回拉**。
+			//   display 只朝 `ideal` 做收敛（两者同源，偏差天然 < 1 刻，不存在累积错位）。
+			float ideal = serIdealPlayhead(d);
+			float err = ideal - displayPlayhead;
+			if (err > PLAYHEAD_JUMP_TICKS) {
+				// 快进快退 / 跳转 / seek：整段跳变（ideal 已经直接跳到新锚点）
 				displayPlayhead += err * PLAYHEAD_GLIDE;
-			} else {
-				// ★ 2026-09-26：单帧推进限幅 —— 挡卡帧尖峰（例：点聊天栏按钮时 consume 额外播一声
-				//   ui.button.click，掉帧让 gameTimeDeltaTicks 突增；工具路径不播声所以感觉不抽）。
-				displayPlayhead += Math.min(deltaTracker.getGameTimeDeltaTicks(), PLAYHEAD_MAX_STEP);
-				float over = Math.abs(err) - PLAYHEAD_DEAD_BAND;
-				if (over > 0f) {
-					displayPlayhead += Math.signum(err) * over * PLAYHEAD_PULL;
-				}
+			} else if (err < -PLAYHEAD_JUMP_TICKS) {
+				// 整段后退（跳回记录点）：同样滑行
+				displayPlayhead += err * PLAYHEAD_GLIDE;
+			} else if (err != 0f) {
+				// 小幅追平：每帧吃掉大部分差值（时间常数约 2~3 帧，肉眼是「跟手」而非「拖尾」）
+				displayPlayhead += err * 0.5f;
 			}
 		}
 
 		// ── 节奏染色刻度：按时间点分段（每段用各自 tpb/bpb 画小节线；时间点存在即新小节起点） ──
 		float start = displayPlayhead - len / 3.0f;
 		int end = (int) (start + len);
+		// ★ 2026-11-04 临时诊断（**逐帧**统计，不再每 10 帧采样 —— 采样会漏掉帧间抖动）：
+		//   累计「本帧 start 与上一帧的差」，并统计「后退」次数与最大后退幅度。
+		//   播放中应该**零后退**；暂停后应**零变化**。每 3 秒输出一次汇总。
+		if (DEBUG_PAUSE) {
+			if (diagHavePrev) {
+				float delta = start - diagPrevStart;
+				if (d.playing()) {
+					diagFrameCnt++;
+					if (delta < -0.005f) { diagBackCount++; if (delta < diagMaxBack) diagMaxBack = delta; }
+					if (delta > diagMaxFwd) diagMaxFwd = delta;
+					if (delta < diagMinFwd) diagMinFwd = delta;
+					if (delta < 1e-4f) diagStallCnt++;   // 本帧几乎没动 = 视觉上的卡段
+				} else {
+					diagPauseCnt++;
+					float ad = Math.abs(delta);
+					if (ad > diagMaxPauseDelta) diagMaxPauseDelta = ad;
+				}
+			}
+			diagPrevStart = start;
+			diagHavePrev = true;
+			long dn = System.currentTimeMillis();
+			if (dn - diagReportMs >= 3000) {
+				diagReportMs = dn;
+				LOGGER.info("[TimelineDiag] 播放帧={} 停滞帧={} 后退={} 最小前进={} 最大前进={} ｜ 暂停帧={} 暂停最大帧间变化={} ｜ ser={} 显示={} 领先={} playing={}",
+						diagFrameCnt, diagStallCnt, diagBackCount,
+						String.format("%.4f", diagMinFwd), String.format("%.4f", diagMaxFwd),
+						diagPauseCnt, String.format("%.4f", diagMaxPauseDelta),
+						d.playhead(), String.format("%.3f", displayPlayhead),
+						String.format("%.3f", displayPlayhead - d.playhead()), d.playing());
+				diagFrameCnt = 0; diagBackCount = 0; diagStallCnt = 0; diagMinFwd = 0f; diagMaxBack = 0f; diagMaxFwd = 0f;
+				diagPauseCnt = 0; diagMaxPauseDelta = 0f;
+			}
+		}
 
 		List<TimingEntry> timings = d.timings();
 		// 无时间点时用播放头所在段参数作全局网格（sectionStart=0）
