@@ -46,11 +46,15 @@ processResources {
 	}
 }
 
-// 开发启动：直接使用 PCL 实例的游戏目录（同一套存档/数据包/资源包/配置），
-// mod 本体由开发类路径提供，勿在 mods 文件夹里放 rhythm_axe_mod/fabric-api 的 jar（dev_client.ps1 会自动处理）。
+// 开发启动：默认用 Gradle 的 ./run；想共用真实实例（同一套存档/数据包/资源包/日志）时，
+// 用 -PgameDir="D:/path/to/.minecraft/versions/26.3 Rhythm_Axe" 或环境变量 MC_VERSION_DIR 指定。
+// mod 本体由开发类路径提供，勿在 mods 里放 rhythm_axe_mod/fabric-api（dev_client.ps1 会自动处理）。
 tasks.named('runClient', JavaExec) {
 	jvmArgs '-Xmx4G'
-	args '--gameDir', 'D:\\Program Files (x86)\\Minecrafts\\PCL 正式版 2.10.3 (1)\\.minecraft\\versions\\26.2-Fabric 0.19.5 Rhythm_Axe'
+	def gameDir = (project.findProperty('gameDir') ?: System.getenv('MC_VERSION_DIR') ?: '').toString()
+	if (gameDir) {
+		args '--gameDir', gameDir.replace('\\', '/')
+	}
 }
 
 tasks.withType(JavaCompile).configureEach {

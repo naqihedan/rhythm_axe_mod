@@ -24,7 +24,7 @@ import net.minecraft.world.scores.ScoreHolder;
  * 任何存储异常/数据缺失都静默回退到 mspt，保证 playmusic 永远可用。
  *
  * 另：{@link #gamePlayheadMs} 给「音乐对齐游戏」提供游戏播放头毫秒
- * （编辑器试听 = maps.editor.playhead；正式游玩 = play_state.time），见《设置.md》对齐开关。
+ * （编辑器试玩 = maps.editor.playhead；正式游玩 = play_state.time），见《设置.md》对齐开关。
  */
 public final class MusicTime {
 	private static final Identifier EDITOR_STORAGE = Identifier.parse("rhythm_axe:maps.editor");
@@ -77,7 +77,7 @@ public final class MusicTime {
 	 *   时间点取运行存储 {@code rhythm_axe:runtime.timing_points}（开局从谱面拷贝，与 tick rate 同源）；
 	 * - 都不在 / 对齐开关关闭 / 音乐尚未开始（time&lt;0）/ 读取异常 → 返回 -1（调用方跳过对齐）。
 	 *
-	 * 开关 = options 计分板 {@code audio_align}（编辑器试听与正式游玩**共用同一个开关**；
+	 * 开关 = options 计分板 {@code audio_align}（编辑器试玩与正式游玩**共用同一个开关**；
 	 * 0=关，缺失或其它值=开，见《设置.md》）。
 	 */
 	public static int gamePlayheadMs(MinecraftServer server) {
