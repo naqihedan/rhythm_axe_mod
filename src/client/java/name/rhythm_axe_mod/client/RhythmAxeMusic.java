@@ -34,7 +34,7 @@ import net.minecraft.world.scores.ReadOnlyScoreInfo;
 import net.minecraft.world.scores.ScoreHolder;
 
 /**
- * 演奏音乐播放器（阶段0，多人版）：**编辑器试听**与**正式游玩**共用同一条播放路径
+ * 演奏音乐播放器（阶段0，多人版）：**编辑器试玩**与**正式游玩**共用同一条播放路径
  * （都由数据包 /playmusic 驱动，见《游玩谱面.md》音乐播放）。
  *
  * 思路：MC 26.x 的 JOrbisAudioStream 是纯顺序解码、没有 seek 接口，
@@ -60,7 +60,7 @@ public class RhythmAxeMusic {
     /** 解码保护上限：最多解析 20 分钟的采样，防止异常文件死循环 */
     private static final long MAX_DECODE_SAMPLES = 20L * 60 * 48000;
 
-    // ── 「音乐对齐游戏」自动对齐参数（音乐服从游戏，永不改动播放头；编辑器试听与正式游玩共用） ──
+    // ── 「音乐对齐游戏」自动对齐参数（音乐服从游戏，永不改动播放头；编辑器试玩与正式游玩共用） ──
     /**
      * **0.25x 下实测标定的补偿量**（音乐 ms，负 = 让音频更晚；2026-09-21 用户用耳朵标定）。
      * 计分板 `audio_sync_offset` 缺失时用它；设成其它值（含 0 = 关掉补偿）则覆盖。
@@ -353,7 +353,7 @@ public class RhythmAxeMusic {
      * 每客户端刻调用一次（只许在 ClientTickEvents 里调，渲染帧回调会多算刻数）：
      * **把音频对齐到游戏播放头** —— 方向是「音乐服从游戏」，播放头一动不动。
      *
-     * 目标位置（{@link #gamePlayheadMs()}）：编辑器试听 = maps.editor.playhead；
+     * 目标位置（{@link #gamePlayheadMs()}）：编辑器试玩 = maps.editor.playhead；
      * 正式游玩 = play_state.time（歌曲时间轴），两者都是服务端刻、由 {@link MusicTime} 换算成毫秒。
      * 偏差 delta = 出声位置 − 播放头毫秒（同一套源时间轴）。
      *
@@ -542,7 +542,7 @@ public class RhythmAxeMusic {
     }
 
     /**
-     * 当前**真实**刻长（ms）：编辑器试听与正式游玩都会把 tick rate 设成「谱面刻长 ÷ 播放速度」，
+     * 当前**真实**刻长（ms）：编辑器试玩与正式游玩都会把 tick rate 设成「谱面刻长 ÷ 播放速度」，
      * 所以慢放时它变长。对齐窗口不能直接用它的毫秒数（那是真实时间，不是音乐时间），
      * 必须先 × {@link #speed} 换到音乐源时间轴——见 {@link #alignTick()} 的量纲说明。
      */
@@ -669,7 +669,7 @@ public class RhythmAxeMusic {
 
     /**
      * 游戏播放头毫秒（「音乐对齐游戏」的目标位置）：
-     * 编辑器试听 = maps.editor.playhead；正式游玩 = play_state.time —— 都由
+     * 编辑器试玩 = maps.editor.playhead；正式游玩 = play_state.time —— 都由
      * {@link MusicTime#gamePlayheadMs} 从服务端状态读。
      * **单人**：直接读集成服务端（零延迟）；**多人**：用服务端每刻推送的值
      * （{@link #setPushedPlayhead}，超过 {@link #PUSHED_HEAD_TTL_MS} 没更新就当失效）；
@@ -829,7 +829,7 @@ public class RhythmAxeMusic {
     private static void startWithData(String soundId, PcmData data, int startMs, float newSpeed, float volume) {
         // ★ 起点锚定：包里的 startMs 是「服务端下指令那一刻」算的，等包到客户端已经过了 1~2 刻
         //   （25~50ms），直接用它起点天然偏早。起播这一瞬现取一次播放头更准：
-        //   编辑器试听（playhead 刻）与正式游玩（time 刻，time==0 起播）用的是同一套换算，
+        //   编辑器试玩（playhead 刻）与正式游玩（time 刻，time==0 起播）用的是同一套换算，
         //   所以两种模式都能锚定；多人拿不到服务端状态（返回 -1）就用原值。
         //   偏差过大的情形（音乐与游戏播放头本就不在同一时间轴）不锚定，避免把起点拽到无关位置。
         //

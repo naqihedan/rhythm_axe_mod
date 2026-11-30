@@ -346,11 +346,11 @@ public class RhythmAxeMod implements ModInitializer {
 				source.sendSuccess(() -> Component.literal("  §7音符数/事件指令数 ≥2 时在格子右下角显示数量角标"), false);
 				source.sendSuccess(() -> Component.literal(""), false);
 				source.sendSuccess(() -> Component.literal("§e音乐自动对齐游戏："), false);
-				source.sendSuccess(() -> Component.literal("  §7编辑器试听对编辑器播放头、正式游玩对歌曲时间轴（play_state.time）：偏差出窗且已稳住 → 自动把音频挪过去（只动音频）"), false);
+				source.sendSuccess(() -> Component.literal("  §7编辑器试玩对编辑器播放头、正式游玩对歌曲时间轴（play_state.time）：偏差出窗且已稳住 → 自动把音频挪过去（只动音频）"), false);
 				source.sendSuccess(() -> Component.literal("  §7目标位置 = 刻内相位补偿 + 居中半刻 + §faudio_sync_offset§7（只动音频，不动播放头）"), false);
 				source.sendSuccess(() -> Component.literal("  §7容差 = max(20 音乐ms, 每刻音乐ms/2+10)；单次最多挪 400ms×速度；对齐后冷却 20 刻"), false);
 				source.sendSuccess(() -> Component.literal("  §7seek 落点残差自动学习（否则落点偏差会被当成新偏差 → “音乐一直在自动调整”）"), false);
-				source.sendSuccess(() -> Component.literal("  §7开关 = options 计分板 §faudio_align§7（1=开，0=关；编辑器试听与游玩共用）"), false);
+				source.sendSuccess(() -> Component.literal("  §7开关 = options 计分板 §faudio_align§7（1=开，0=关；编辑器试玩与游玩共用）"), false);
 				source.sendSuccess(() -> Component.literal("  §7标定 = options 计分板 §faudio_sync_offset§7（默认 §f-50§7 = 0.25x 下所需补偿；按 (1−速度)/0.75 缩放，1x 自动归零）"), false);
 				source.sendSuccess(() -> Component.literal("  §7全局音乐偏移 = options 计分板 §fmusic_offset§7（默认 §f0§7；§f正=音乐延后§7、负=音乐提前，声音晚到的设备填负值；常数，不随速度缩放）"), false);
 				source.sendSuccess(() -> Component.literal("  §7谱面音乐偏移 = 谱面根字段 §fmusic_offset§7（§f正=音乐延后§7，§f只有延后没有提前§7；§ftime=0 起先静音该毫秒再出声，与全局偏移独立叠加）"), false);
