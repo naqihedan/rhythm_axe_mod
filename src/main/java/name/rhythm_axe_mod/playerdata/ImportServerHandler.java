@@ -181,12 +181,11 @@ public final class ImportServerHandler {
 		}
 		if (!isOwner(player)) {
 			sendResult(player, new ImportPayloads.ResultPayload(false, 0, 0, 0,
-					"这次导入由另一位玩家发起，请自己重新打开界面"));
+					"这次导入由另一位玩家发起，请自己重新打开界面", 0, 0));
 			return;
 		}
 		try {
 			Set<Path> keep = new LinkedHashSet<>();
-			Set<String> wanted = new LinkedHashSet<>(worldPaths);
 			for (String p : worldPaths) {
 				Path abs;
 				try {
@@ -200,7 +199,7 @@ public final class ImportServerHandler {
 			}
 			if (keep.isEmpty()) {
 				sendResult(player, new ImportPayloads.ResultPayload(false, 0, 0, 0,
-						"勾选的存档已不可用（可能被移动或删除）"));
+						"勾选的存档已不可用（可能被移动或删除）", 0, 0));
 				release(player);
 				return;
 			}
@@ -218,13 +217,19 @@ public final class ImportServerHandler {
 				refreshed += r.refreshed();
 				total += r.total();
 			}
-			sendResult(player, new ImportPayloads.ResultPayload(true, added, refreshed, total, m.label()));
+
+			// 写回会改变当前存档的玩家数/条数，随结果一起回传，界面顶部状态即刻刷新
+			ScoresSection.Stats cur = ScoresSection.statsOfExtracted(
+					new ScoresSection().readCurrent(server));
+			sendResult(player, new ImportPayloads.ResultPayload(true, added, refreshed, total, m.label(),
+					cur.players(), cur.entries()));
 			RhythmAxeMod.LOGGER.info("[Import] UI 写回完成 by={} mode={} keep={} added={} refreshed={} total={}",
 					player.getGameProfile().name(), m, keep.size(), added, refreshed, total);
 			release(player);
 		} catch (Throwable t) {
 			RhythmAxeMod.LOGGER.warn("[Import] UI 写回失败: {}", t.toString());
-			sendResult(player, new ImportPayloads.ResultPayload(false, 0, 0, 0, "写入失败：" + t.getMessage()));
+			sendResult(player, new ImportPayloads.ResultPayload(false, 0, 0, 0,
+					"写入失败：" + t.getMessage(), 0, 0));
 			release(player);
 		}
 	}

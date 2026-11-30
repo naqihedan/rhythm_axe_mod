@@ -283,6 +283,9 @@ public final class ImportScreen extends Screen {
 			setStatus("导入失败：" + payload.message());
 			return;
 		}
+		// 顶部「当前存档已有 X 名玩家 / Y 条成绩」也要跟着刷新，否则导入后仍显示旧值
+		currentPlayers = payload.currentPlayers();
+		currentEntries = payload.currentEntries();
 		setStatus("已导入：新增 " + payload.added() + " 条 · 刷新 " + payload.refreshed()
 				+ " 条 · 当前共 " + payload.total() + " 条");
 	}

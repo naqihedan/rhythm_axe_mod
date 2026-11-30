@@ -134,9 +134,14 @@ public final class ImportPayloads {
 		}
 	}
 
-	/** 服务端→客户端：写回结果。 */
-	public record ResultPayload(boolean ok, int added, int refreshed, int total, String message)
-			implements CustomPacketPayload {
+	/**
+	 * 服务端→客户端：写回结果。
+	 *
+	 * @param currentPlayers 写回后当前存档的玩家数（用于刷新顶部状态，不必再发一次浏览器请求）
+	 * @param currentEntries 写回后当前存档的成绩条数
+	 */
+	public record ResultPayload(boolean ok, int added, int refreshed, int total, String message,
+			int currentPlayers, int currentEntries) implements CustomPacketPayload {
 		public static final Type<ResultPayload> TYPE = new Type<>(Identifier.parse("rhythm_axe_mod:import_result"));
 		public static final StreamCodec<ByteBuf, ResultPayload> STREAM_CODEC = StreamCodec.composite(
 				ByteBufCodecs.BOOL, ResultPayload::ok,
@@ -144,6 +149,8 @@ public final class ImportPayloads {
 				ByteBufCodecs.VAR_INT, ResultPayload::refreshed,
 				ByteBufCodecs.VAR_INT, ResultPayload::total,
 				ByteBufCodecs.STRING_UTF8, ResultPayload::message,
+				ByteBufCodecs.VAR_INT, ResultPayload::currentPlayers,
+				ByteBufCodecs.VAR_INT, ResultPayload::currentEntries,
 				ResultPayload::new);
 
 		@Override
