@@ -67,6 +67,8 @@ public class RhythmAxeModClient implements ClientModInitializer {
 				context.client().execute(() -> TimelineGui.show(payload)));
 		ClientPlayNetworking.registerGlobalReceiver(TimelinePayloads.HidePayload.TYPE, (payload, context) ->
 				context.client().execute(TimelineGui::hide));
+				// 旧存档导入界面（mod 自绘 Screen）：接收扫描结果 / 写回结果
+				ImportClient.register();
 		// 客户端 tick rate（多人）：服务端下发「本客户端应使用的速率」→ 驱动 DeltaTrackerTimerMixin 变速
 		ClientPlayNetworking.registerGlobalReceiver(TickratePayloads.TickratePayload.TYPE, (payload, context) ->
 				context.client().execute(() -> TickrateState.setClientTickRate(payload.clientRate())));

@@ -14,7 +14,9 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
 
 import name.rhythm_axe_mod.music.MusicTime;
+import name.rhythm_axe_mod.networking.ImportPayloads;
 import name.rhythm_axe_mod.networking.MusicPayloads;
+import name.rhythm_axe_mod.playerdata.ImportServerHandler;
 import name.rhythm_axe_mod.networking.TickratePayloads;
 import name.rhythm_axe_mod.networking.TimelinePayloads;
 import net.fabricmc.api.ModInitializer;
@@ -68,6 +70,14 @@ public class RhythmAxeMod implements ModInitializer {
 		PayloadTypeRegistry.serverboundPlay().register(TimelinePayloads.ClientWindowPayload.TYPE, TimelinePayloads.ClientWindowPayload.STREAM_CODEC);
 		ServerPlayNetworking.registerGlobalReceiver(TimelinePayloads.ClientWindowPayload.TYPE, (payload, context) ->
 				TimelineSync.setWindowLen(payload.windowLen()));
+				// 旧存档导入界面（mod 自绘 Screen）：客户端→服务端请求 + 结果回传
+						PayloadTypeRegistry.serverboundPlay().register(ImportPayloads.BrowsePayload.TYPE, ImportPayloads.BrowsePayload.STREAM_CODEC);
+						PayloadTypeRegistry.serverboundPlay().register(ImportPayloads.ApplyPayload.TYPE, ImportPayloads.ApplyPayload.STREAM_CODEC);
+						// ⚠️ OpenPayload 是**服务端→客户端**（通知客户端打开界面），必须注册在 clientbound！
+						PayloadTypeRegistry.clientboundPlay().register(ImportPayloads.OpenPayload.TYPE, ImportPayloads.OpenPayload.STREAM_CODEC);
+						PayloadTypeRegistry.clientboundPlay().register(ImportPayloads.ListPayload.TYPE, ImportPayloads.ListPayload.STREAM_CODEC);
+						PayloadTypeRegistry.clientboundPlay().register(ImportPayloads.ResultPayload.TYPE, ImportPayloads.ResultPayload.STREAM_CODEC);
+						ImportServerHandler.register();
 		// 客户端→服务端：音乐实际播放位置（诊断「音乐/游戏不同步」；也为后续「音乐驱动播放头」预留）
 		PayloadTypeRegistry.serverboundPlay().register(MusicPayloads.MusicPosPayload.TYPE, MusicPayloads.MusicPosPayload.STREAM_CODEC);
 		ServerPlayNetworking.registerGlobalReceiver(MusicPayloads.MusicPosPayload.TYPE, (payload, context) -> {
@@ -108,8 +118,11 @@ public class RhythmAxeMod implements ModInitializer {
 		});
 
 		CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
-			registerHelpCommand(dispatcher);
 			registerMusicCommands(dispatcher);
+					// /rhythm_axe_mod 根节点：帮助 + 旧存档导入（import 子树）
+					var root = helpCommand();
+					name.rhythm_axe_mod.playerdata.ImportCommands.attach(root);
+					dispatcher.register(root);
 		});
 
 		// 编辑器可视化时间轴：每刻推送窗口数据（开关 = options 计分板 editor_timeline_gui）
@@ -301,8 +314,8 @@ public class RhythmAxeMod implements ModInitializer {
 
 	// ── 帮助指令 ──
 
-	private static void registerHelpCommand(CommandDispatcher<CommandSourceStack> dispatcher) {
-		dispatcher.register(Commands.literal("rhythm_axe_mod")
+	private static com.mojang.brigadier.builder.LiteralArgumentBuilder<CommandSourceStack> helpCommand() {
+			return Commands.literal("rhythm_axe_mod")
 			.executes(ctx -> {
 				CommandSourceStack source = ctx.getSource();
 				source.sendSuccess(() -> Component.literal("§6=== 节奏地图 Mod 帮助 (Rhythm Axe Mod) ==="), false);
@@ -350,9 +363,15 @@ public class RhythmAxeMod implements ModInitializer {
 				source.sendSuccess(() -> Component.literal("§e速率持久化：§f退出存档记录当前速率，重进自动恢复（无记录则 20 tps 兜底）"), false);
 				source.sendSuccess(() -> Component.literal("§e音乐续播：§f退出存档时记住在播曲目与进度，重进同一存档从该进度接着播（客户端 config 里存）"), false);
 				source.sendSuccess(() -> Component.literal("§e命令确认弹窗：§f由 gamerule rhythm_axe_mod:confirm_command 控制（默认true=原版确认，false=跳过）"), false);
+				source.sendSuccess(() -> Component.literal("§e导入旧存档成绩："), false);
+								source.sendSuccess(() -> Component.literal("  §a/rhythm_axe_mod import§f  打开导入界面（浏览所有版本的存档，勾选后导入）"), false);
+								source.sendSuccess(() -> Component.literal("  §a/rhythm_axe_import§f  （客户端命令）同上，不用经过服务端"), false);
+				source.sendSuccess(() -> Component.literal("  §7合并方式：取最高（推荐，永不降分）/ 完全覆盖（以旧存档为准）"), false);
+				source.sendSuccess(() -> Component.literal("  §7只处理旧存档已有的成绩；当前存档独有的条目不会被删除"), false);
+								source.sendSuccess(() -> Component.literal("  §7命令行兜底：import <路径> / import scan / import mode / import apply"), false);
+				source.sendSuccess(() -> Component.literal(""), false);
 				source.sendSuccess(() -> Component.literal("§6========================================"), false);
 				return 1;
-			})
-		);
+							});
 	}
 }
