@@ -6,6 +6,7 @@
 		"DeltaTrackerTimerMixin",
 		"MinecraftClientMixin",
 		"ClickEventConfirmBypassMixin",
+		"AudioLibraryMixin",
 		"SoundManagerMixin"
 	],
 	"injectors": {

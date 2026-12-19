@@ -12,6 +12,7 @@ import java.util.Optional;
 import javax.sound.sampled.AudioFormat;
 
 import org.lwjgl.openal.AL10;
+import org.lwjgl.openal.ALC10;
 import org.slf4j.Logger;
 
 import com.mojang.logging.LogUtils;
@@ -180,7 +181,8 @@ public class RhythmAxeMusic {
     private static final int PUSHED_HEAD_PING_CAP_MS = 100;
 
     private static int source = 0;
-    private static int[] buffers = new int[BUFFER_COUNT];
+    private static long sourceContext;
+    private static final int[] buffers = new int[BUFFER_COUNT];
 
     private static short[] pcm;        // 交错排列的 16bit PCM
     private static int channels;       // 声道数
@@ -331,7 +333,7 @@ public class RhythmAxeMusic {
      * 与 {@link #queuedMs()} 的差 = 声卡排队深度（诊断用；排队位置天然提前若干缓冲）。
      */
     public static int audibleMs() {
-        if (pcm == null || source == 0 || !playing || sampleRate <= 0 || !somethingQueued) {
+        if (pcm == null || !playing || sampleRate <= 0 || !somethingQueued || !ownsSource()) {
             return -1;
         }
         int offset = org.lwjgl.openal.AL11.alGetSourcei(source, org.lwjgl.openal.AL11.AL_SAMPLE_OFFSET);
@@ -729,7 +731,7 @@ public class RhythmAxeMusic {
         if (pcm == null || sampleRate <= 0) {
             return false;
         }
-        ensureAl();
+        if (!ensureAl()) return false;
         int frameCount = pcm.length / channels;
         double targetFrame = Math.min(Math.max(0, targetMs) * (double) sampleRate / 1000.0,
                 Math.max(0, frameCount - 1));
@@ -885,7 +887,11 @@ public class RhythmAxeMusic {
         currentId = soundId;
 
         // 初始化 OpenAL 资源
-        ensureAl();
+        if (!ensureAl()) {
+            stop();
+            message("§c错误：无法创建音乐声源");
+            return;
+        }
         AL10.alSourceStop(source);
         unqueueAll();
 
@@ -1028,8 +1034,7 @@ public class RhythmAxeMusic {
 
     /** 从指定源毫秒排入首批缓冲并开声（预卷结束时用；进度条/对齐参数一并复位）。 */
     private static void startAtMs(int startMs) {
-        ensureAl();
-        if (source == 0 || pcm == null) {
+        if (pcm == null || !ensureAl()) {
             return;
         }
         AL10.alSourceStop(source);
@@ -1250,32 +1255,11 @@ public class RhythmAxeMusic {
             pendingId = null;   // 还在解码等待中就被暂停 → 不再补播
             return;
         }
-        // ★ 预卷静音期间按暂停：没有排队缓冲，只需停掉「等待」并记住意图（resume 时重新等）
-        if (prerollWaiting) {
-            prerollWaiting = false;
-            prerollTargetHeadMs = 0;
-            playing = false;
-            AL10.alSourceStop(source);
-            unqueueAll();
-            somethingQueued = false;
-            return;
-        }
-        // ★ 排队位置（outPos）比真正「出声」的位置提前若干缓冲（约 300ms）。停之前必须把 outPos
-        //   拉回出声位置：unqueueAll 会丢掉「已排入但还没播出去」的那几个缓冲，若仍按 outPos 续播，
-        //   那段音乐就凭空消失 → 续播瞬间音乐前跳（实测暂停一次后偏差 +59~+129ms，音乐超前）。
-        double audibleFrames = outputBase + (double) playedBuffers * BUFFER_SAMPLES
-                + Math.max(0, org.lwjgl.openal.AL11.alGetSourcei(source, org.lwjgl.openal.AL11.AL_SAMPLE_OFFSET));
-        if (audibleFrames > 0) {
-            outPos = Math.floor(audibleFrames);
-        }
-        // 用 alSourceStop 而非 alSourcePause：只有 stop 后 unqueue 才能清掉所有排队缓冲。
-        // alSourcePause 会让未播完的缓冲一直留在队列里（alSourceUnqueueBuffers 只能清已播完的），
-        // 之后 resume/play 会把这些残留缓冲一起播出来 → 提示音/错位/无声。
-        // 播放位置由 outPos 记录，恢复时重新排队即可精确续播。
-        AL10.alSourceStop(source);
-        unqueueAll();
-        somethingQueued = false;
+        rememberPosition();
+        prerollWaiting = false;
+        prerollTargetHeadMs = 0;
         playing = false;
+        releaseSource();
         // 不再弹客户端聊天消息：与 playmusic 一致 —— 客户端反馈无法区分执行者，
         // 数据包（编辑器暂停/到尾自动暂停）调用时不该刷聊天栏；玩家手动 /pausemusic 时由服务端 feedbackIfPlayer 反馈。
     }
@@ -1286,7 +1270,8 @@ public class RhythmAxeMusic {
             return;
         }
         // 上下文可能已重建（设备切换/重载），确保作用于有效 source。
-        ensureAl();
+        if (!ensureAl()) return;
+        finished = false;
         // ★ 续播时重新计算「该不该先静音等」：暂停期间播放头会继续走，
         //   这里按当前播放头重算一次预卷，避免延后量在续播时被吃掉。
         //   总延后量 = −(起播锚点里加的那一项)，与 startWithData 同一公式。
@@ -1319,10 +1304,7 @@ public class RhythmAxeMusic {
 
     /** 停止并释放音乐。 */
     public static void stop() {
-        if (source != 0) {
-            AL10.alSourceStop(source);
-            unqueueAll();
-        }
+        releaseSource();
         pcm = null;
         playing = false;
         finished = false;
@@ -1349,20 +1331,17 @@ public class RhythmAxeMusic {
             }
             return;
         }
-        if (source == 0 || pcm == null) {
-            return;
+        if (pcm == null || !playing || prerollWaiting) return;
+        if (!ownsSource()) {
+            if (mc.isPaused() || !ensureAl()) return;
+            outputBase = outPos;
+            playedBuffers = 0;
+            finished = false;
+            for (int buf : buffers) queueNext(buf);
+            somethingQueued = true;
+            AL10.alSourcePlay(source);
         }
-        // ★ 跟随游戏内音量设置（玩家拖动「音乐」/「主音量」滑块即时生效）
         refreshGain();
-        // ★ 预卷静音等待中（2026-10-28）：没有排队缓冲，不需要回收/续排（prerollTick 到点开声）
-        if (prerollWaiting) {
-            return;
-        }
-        // ★ 音频设备切换/资源包重载/重进存档 → MC 重建 AL 上下文 → 旧 source 失效。
-        //   检测到即重建并从中断处续播（否则切换播放设备后音乐静默停止，不跟随新设备）。
-        if (!AL10.alIsSource(source)) {
-            reattachOnStaleSource();
-        }
         // ★ 游戏暂停（单人暂停菜单/`/tick freeze` 等）时暂停音乐，与 playsound 一致；
         //   恢复时若用户仍想播放则继续（playing 仅表示用户意图，不受此影响）。
         boolean gamePaused = mc.isPaused();
@@ -1388,6 +1367,7 @@ public class RhythmAxeMusic {
             int state = AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE);
             if (queued == 0 && state == AL10.AL_STOPPED) {
                 playing = false;
+                releaseSource();
             }
         }
     }
@@ -1543,14 +1523,35 @@ public class RhythmAxeMusic {
         return new PcmData(out, ch, rate, fmtAl);
     }
 
-    /** 生成新的 source 与缓冲（上下文重建后旧句柄失效，需重建）。 */
-    private static void createSourceBuffers() {
-        source = AL10.alGenSources();
-        AL10.alGenBuffers(buffers);
-        AL10.alSourcei(source, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
-        AL10.alSourcef(source, AL10.AL_GAIN, 1f);
-        AL10.alSourcef(source, AL10.AL_PITCH, 1f);
-        appliedGain = -1f;   // 新 source 增益回到 1.0 → 下一次 refreshGain 必须重写
+    // OpenAL 的编号只在所属上下文中有效。设备重建后同一编号可能已分给原版音效。
+    private static boolean ownsSource() {
+        return source != 0 && sourceContext == ALC10.alcGetCurrentContext() && AL10.alIsSource(source);
+    }
+
+    private static void rememberPosition() {
+        if (somethingQueued && ownsSource()) {
+            int offset = org.lwjgl.openal.AL11.alGetSourcei(source, org.lwjgl.openal.AL11.AL_SAMPLE_OFFSET);
+            outPos = outputBase + (double) playedBuffers * BUFFER_SAMPLES + Math.max(0, offset);
+        }
+    }
+
+    /** 在游戏销毁上下文前清除编号，即使下次上下文地址也被复用。 */
+    public static void onAudioCleanup() {
+        rememberPosition();
+        releaseSource();
+    }
+
+    private static void releaseSource() {
+        if (ownsSource()) {
+            AL10.alSourceStop(source);
+            AL10.alDeleteSources(source);
+            AL10.alDeleteBuffers(buffers);
+        }
+        source = 0;
+        sourceContext = 0;
+        java.util.Arrays.fill(buffers, 0);
+        somethingQueued = false;
+        appliedGain = -1f;
     }
 
     // ==================== 音量跟随游戏设置 ====================
@@ -1586,7 +1587,7 @@ public class RhythmAxeMusic {
             return;
         }
         float gain = clamp01(baseVolume * musicGain());
-        if (Math.abs(gain - appliedGain) < 0.001f) {
+        if (gain == appliedGain) {
             return;
         }
         appliedGain = gain;
@@ -1597,32 +1598,24 @@ public class RhythmAxeMusic {
         return v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
-    /** 惰性创建 OpenAL source 与缓冲。 */
-    private static void ensureAl() {
-        // 重载资源包(/reload)、重进存档、退出编辑器再进入后，OpenAL 上下文可能被重建，
-        // 旧的 source/buffers 变成失效句柄；此时若仍用旧 source 去 alSourcePlay 会静默无声。
-        // 用 alIsSource 检测失效则重新生成，保证每次 play 都作用于有效 source。
-        if (source == 0 || !AL10.alIsSource(source)) {
-            createSourceBuffers();
+    private static boolean ensureAl() {
+        if (!ownsSource()) {
+            releaseSource();
+            sourceContext = ALC10.alcGetCurrentContext();
+            if (sourceContext == 0) return false;
+            source = AL10.alGenSources();
+            if (source == 0) return false;
+            AL10.alGenBuffers(buffers);
+            if (buffers[0] == 0) {
+                AL10.alDeleteSources(source);
+                source = 0;
+                return false;
+            }
+            AL10.alSourcei(source, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
         }
-    }
-
-    /** 上下文重建（音频设备切换/重载/重进存档）后旧 source 失效：重建并按 outPos 无缝续播。 */
-    private static void reattachOnStaleSource() {
-        createSourceBuffers();
-        // ★ 预卷静音等待中（2026-10-28）：不该出声，别排缓冲（prerollTick 会到点开声）
-        if (prerollWaiting) {
-            somethingQueued = false;
-            return;
-        }
-        // queueNext 完全由 outPos 决定（无累计状态），重建后可从中断处无缝继续。
-        for (int i = 0; i < BUFFER_COUNT; i++) {
-            queueNext(buffers[i]);
-        }
-        somethingQueued = true;
-        if (playing) {
-            AL10.alSourcePlay(source);
-        }
+        // 恢复、跳转或换设备后的第一帧也必须使用当前音量。
+        refreshGain();
+        return true;
     }
 
     /** 清空声卡排队的所有缓冲。 */
