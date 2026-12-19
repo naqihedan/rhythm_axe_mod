@@ -247,6 +247,14 @@ public final class ScoresSection implements ImportSection {
 
 		storage.set(SCORES, newScores);
 		storage.set(SCORES_INDEX, newIndex);
+		// 数据包在下一刻统一重建 Best 10。旧数据包没有 Rating 时无需通知。
+		Identifier rating = Identifier.parse("rhythm_axe:rating");
+		CompoundTag state = storage.get(rating);
+		if (state.contains("migrated")) {
+			CompoundTag pending = state.copy();
+			pending.putBoolean("dirty", true);
+			storage.set(rating, pending);
+		}
 
 		int total = 0;
 		for (Map<String, CompoundTag> maps : result.values()) {
