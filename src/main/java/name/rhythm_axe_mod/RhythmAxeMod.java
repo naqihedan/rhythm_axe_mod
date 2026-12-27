@@ -122,10 +122,19 @@ public class RhythmAxeMod implements ModInitializer {
 					// /rhythm_axe_mod 根节点：帮助 + 旧存档导入（import 子树）
 					var root = helpCommand();
 					name.rhythm_axe_mod.playerdata.ImportCommands.attach(root);
-					dispatcher.register(root);
+					var timing = Commands.literal("timing").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS));
+                    for (String op : java.util.List.of("migrate", "prepare", "shift", "abs")) {
+                        timing.then(Commands.literal(op).executes(ctx ->
+                            name.rhythm_axe_mod.music.TimingData.run(ctx.getSource(), op)));
+                    }
+                    root.then(timing);
+                    // /rhythm_axe_mod admin：供数据包判定 @s 是否管理员（权限 ≥ ADMINS）；返回 1/0 不输出聊天
+                    root.then(Commands.literal("admin").executes(ctx -> AdminCheck.isAdmin(ctx.getSource().getPlayer()) ? 1 : 0));
+                    dispatcher.register(root);
 		});
 
 		// 编辑器可视化时间轴：每刻推送窗口数据（开关 = options 计分板 editor_timeline_gui）
+		ServerTickEvents.END_SERVER_TICK.register(MusicTime::applyTiming);
 		TimelineSync.register();
 
 		// 「音乐对齐游戏」多人支持：每刻把游戏播放头推给收过 /playmusic 的玩家
@@ -369,6 +378,9 @@ public class RhythmAxeMod implements ModInitializer {
 				source.sendSuccess(() -> Component.literal("  §7合并方式：取最高（推荐，永不降分）/ 完全覆盖（以旧存档为准）"), false);
 				source.sendSuccess(() -> Component.literal("  §7只处理旧存档已有的成绩；当前存档独有的条目不会被删除"), false);
 								source.sendSuccess(() -> Component.literal("  §7命令行兜底：import <路径> / import scan / import mode / import apply"), false);
+				source.sendSuccess(() -> Component.literal(""), false);
+				source.sendSuccess(() -> Component.literal("§e时间点指令（编辑器内部调用）："), false);
+				source.sendSuccess(() -> Component.literal("  §a/rhythm_axe_mod timing prepare|migrate|shift|abs§f  校验 / 迁移旧锚点 / 额外刻平移 / 推算只读绝对时间"), false);
 				source.sendSuccess(() -> Component.literal(""), false);
 				source.sendSuccess(() -> Component.literal("§6========================================"), false);
 				return 1;

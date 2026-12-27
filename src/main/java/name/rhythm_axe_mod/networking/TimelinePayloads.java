@@ -70,13 +70,14 @@ public final class TimelinePayloads {
 	}
 
 	/** 窗口内一个时间点（red 已由服务端算好：bpm 或最终 tps 变化）。bpb 供客户端按段绘制小节线。 */
-	public record TimingEntry(int time, float bpm, int tpb, int bpb, boolean red) {
+	public record TimingEntry(int time, float bpm, int tpb, int bpb, boolean red, boolean skipBar) {
 		public static final StreamCodec<ByteBuf, TimingEntry> CODEC = StreamCodec.composite(
 				ByteBufCodecs.VAR_INT, TimingEntry::time,
 				ByteBufCodecs.FLOAT, TimingEntry::bpm,
 				ByteBufCodecs.VAR_INT, TimingEntry::tpb,
 				ByteBufCodecs.VAR_INT, TimingEntry::bpb,
 				ByteBufCodecs.BOOL, TimingEntry::red,
+				ByteBufCodecs.BOOL, TimingEntry::skipBar,
 				TimingEntry::new);
 	}
 
@@ -97,7 +98,7 @@ public final class TimelinePayloads {
 			boolean recordSet, int recordHead, // 记录点：蹲下点击播放/暂停工具设的播放头刻数（客户端画半透明播放头；未设为 false）
 			int timelineLength,
 			float bpm, int bpb, int tpb, // 播放头所在时间点参数
-			float playSpeed,
+			float mspt, float playSpeed,
 			int noteSpeed, // 音符流速（note_speed options），状态栏"1.0x 16"里的 16
 			int unsavedCount, // 未保存编辑数 = |history_cursor - saved_cursor|，状态栏标题左侧
 			boolean unsavedCapped, // 未保存编辑数已达历史上限-1，显示为(上限-2)+
@@ -121,6 +122,7 @@ public final class TimelinePayloads {
 					buf.writeFloat(p.bpm());
 					buf.writeInt(p.bpb());
 					buf.writeInt(p.tpb());
+					buf.writeFloat(p.mspt());
 					buf.writeFloat(p.playSpeed());
 					buf.writeInt(p.noteSpeed());
 					buf.writeInt(p.unsavedCount());
@@ -148,7 +150,7 @@ public final class TimelinePayloads {
 						buf.readFloat(),
 						buf.readInt(),
 						buf.readInt(),
-						buf.readFloat(),
+						buf.readFloat(), buf.readFloat(),
 						buf.readInt(),
 						buf.readInt(),
 						buf.readBoolean(),

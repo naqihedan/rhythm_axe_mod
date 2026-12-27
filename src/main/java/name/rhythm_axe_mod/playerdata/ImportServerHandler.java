@@ -51,6 +51,11 @@ public final class ImportServerHandler {
 		if (server == null) {
 			return;
 		}
+		if (!name.rhythm_axe_mod.AdminCheck.isAdmin(player)) {
+			sendResult(player, new ImportPayloads.ResultPayload(false, 0, 0, 0,
+					"只有管理员可以导入存档", 0, 0));
+			return;
+		}
 		acquire(player);
 		try {
 				// ⚠️ 默认根必须是 versions/（所有实例），不能是 gameDir/saves——
@@ -177,6 +182,11 @@ public final class ImportServerHandler {
 	private static void handleApply(ServerPlayer player, List<String> worldPaths, int mode) {
 		MinecraftServer server = player.level().getServer();
 		if (server == null) {
+			return;
+		}
+		if (!name.rhythm_axe_mod.AdminCheck.isAdmin(player)) {
+			sendResult(player, new ImportPayloads.ResultPayload(false, 0, 0, 0,
+					"只有管理员可以导入存档", 0, 0));
 			return;
 		}
 		if (!isOwner(player)) {

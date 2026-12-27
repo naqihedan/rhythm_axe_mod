@@ -56,7 +56,7 @@ public class TickCommandMixin {
             at = @At("HEAD"))
     private static void beforeSetTickingRate(CommandSourceStack source, float rate, CallbackInfoReturnable<Integer> cir) {
         // 备用来处理其他 mod/指令 通过原版 setTickingRate 设置速率的情况
-        oldMsPerTickForInject = (long) source.getServer().tickRateManager().millisecondsPerTick();
+        oldNsPerTickForInject = source.getServer().tickRateManager().nanosecondsPerTick();
     }
 
     @Inject(method = "setTickingRate(Lnet/minecraft/commands/CommandSourceStack;F)I",
@@ -87,8 +87,8 @@ public class TickCommandMixin {
     private static void adjustTimingDirectly(CommandSourceStack source) {
         try {
             MinecraftServerAccessor srv = (MinecraftServerAccessor) source.getServer();
-            // 计算增量（毫秒），由调用方在 setTickRate 前后传入 oldMsPerTickForInject
-            long deltaNs = ((long) (source.getServer().tickRateManager().millisecondsPerTick()) - oldMsPerTickForInject) * 1_000_000L;
+            // 计算增量（纳秒），由调用方在 setTickRate 前后传入 oldNsPerTickForInject
+            long deltaNs = source.getServer().tickRateManager().nanosecondsPerTick() - oldNsPerTickForInject;
             if (deltaNs != 0) {
                 srv.setNextTickTimeNanos(srv.getNextTickTimeNanos() + deltaNs);
                 if (!timingFieldFound) {
@@ -105,7 +105,7 @@ public class TickCommandMixin {
     }
 
     /** 备用旧速率捕获，用于拦截原版 setTickingRate 的路径 */
-    private static long oldMsPerTickForInject;
+    private static long oldNsPerTickForInject;
 
     /**
      * 尝试通过反射找到服务器内部计时字段(nextTickTime)并调整。
@@ -276,7 +276,7 @@ public class TickCommandMixin {
         String feedback = buildFeedback(spec, rate, sync);
 
         // 设置新速率 + 立即调整计时（增量法）
-        oldMsPerTickForInject = (long) source.getServer().tickRateManager().millisecondsPerTick();
+        oldNsPerTickForInject = source.getServer().tickRateManager().nanosecondsPerTick();
         source.getServer().tickRateManager().setTickRate(rate);
         adjustTimingDirectly(source);
 
@@ -319,7 +319,7 @@ public class TickCommandMixin {
         );
 
         // 设置新速率 + 立即调整计时（增量法）
-        oldMsPerTickForInject = (long) source.getServer().tickRateManager().millisecondsPerTick();
+        oldNsPerTickForInject = source.getServer().tickRateManager().nanosecondsPerTick();
         source.getServer().tickRateManager().setTickRate(rate);
         adjustTimingDirectly(source);
 

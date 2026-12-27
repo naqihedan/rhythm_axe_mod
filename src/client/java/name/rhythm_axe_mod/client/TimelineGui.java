@@ -241,7 +241,7 @@ public final class TimelineGui implements HudElement {
 		if (serAnchorNs == 0L) {
 			return ser;
 		}
-		float msPerTick = 60000f / Math.max(1f, d.bpm() * d.tpb() * Math.max(0.01f, d.playSpeed()));
+		float msPerTick = d.mspt() / Math.max(0.01f, d.playSpeed());
 		float elapsed = (now - serAnchorNs) / 1.0e6f;
 		float ratio = Math.min(elapsed / Math.max(1f, msPerTick), SER_ANCHOR_MAX_RATIO);
 		return ser + ratio;
@@ -456,7 +456,7 @@ public final class TimelineGui implements HudElement {
 			//     ⇒ `display = ideal − playEaseOffset` 从旧位置平滑滑到新位置 = **真正的缓动**。
 			float ideal = serIdealPlayhead(d);
 			int serNow = d.playhead();
-			float msPerTick = 60000f / Math.max(1f, d.bpm() * d.tpb() * Math.max(0.01f, d.playSpeed()));
+			float msPerTick = d.mspt() / Math.max(0.01f, d.playSpeed());
 			float expectStep = 0f;   // 本帧「正常推进」应前进的刻数
 			if (lastFrameNs != 0L && lastSerPlayhead != Integer.MIN_VALUE) {
 				float elapsedMs = (System.nanoTime() - lastFrameNs) / 1.0e6f;
@@ -548,7 +548,7 @@ public final class TimelineGui implements HudElement {
 
 		List<TimingEntry> timings = d.timings();
 		// 无时间点时用播放头所在段参数作全局网格（sectionStart=0）
-		TimingEntry fallback = new TimingEntry(0, d.bpm(), d.tpb(), d.bpb(), true);
+		TimingEntry fallback = new TimingEntry(0, d.bpm(), d.tpb(), d.bpb(), true, false);
 		int ti = 0; // 当前段索引（timings 按 time 升序）
 		int tFirst = (int) Math.floor(start);
 		for (int t = tFirst; t <= end; t++) {
@@ -566,7 +566,7 @@ public final class TimelineGui implements HudElement {
 			int beatLen = tpb * bpb;
 			int rel = t - tp.time();                 // 相对段首
 			int r = ((rel % tpb) + tpb) % tpb;       // 拍内偏移
-			if (rel % beatLen == 0) {
+			if (rel % beatLen == 0 && !(rel == 0 && tp.skipBar())) {
 				graphics.fill(x - 2, timelineTop, x + 1, y2 - 1, withAlpha(COLOR_BAR, alpha));
 			} else if (r == 0) {
 				graphics.fill(x, timelineTop, Math.min(x + 2, x2), y2 - 1, withAlpha(COLOR_BEAT, alpha));

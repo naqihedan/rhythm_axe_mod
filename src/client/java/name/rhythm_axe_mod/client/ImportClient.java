@@ -41,7 +41,13 @@ public final class ImportClient {
 						(payload, context) -> context.client().execute(() ->
 								open())));
 
-		// 客户端命令：/rhythm_axe_import
+		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registry) ->
+                dispatcher.register(ClientCommands.literal("osu_import").executes(ctx -> {
+                    Minecraft.getInstance().setScreenAndShow(new name.rhythm_axe_mod.client.screen.OsuScreen());
+                    return 1;
+                })));
+
+        // 客户端命令：/rhythm_axe_import
 		ClientCommandRegistrationCallback.EVENT.register((dispatcher, registry) ->
 				dispatcher.register(ClientCommands.literal("rhythm_axe_import")
 						.executes(ctx -> {

@@ -104,8 +104,8 @@ public final class ImportCommands {
 									StringArgumentType.getString(ctx, "selection"))));
 
 		return Commands.literal("import")
-						// 权限 0：主入口是打开界面（按钮走这里），非 OP 玩家必须也能用。
-						// 风险可控：只读存档文件 + 写 scores；有并发槽位；「扫描其他版本」要玩家再点。
+						// 权限 0：命令节点不设门槛，改由 openUi / runPreview 里 AdminCheck 判管理员
+						// （这样普通玩家点按钮能得到「只有管理员可以导入存档」的明确提示，而不是「未知命令」）。
 						.requires(Commands.hasPermission(Commands.LEVEL_ALL))
 						// 不带参数 = 打开图形界面（推荐）
 						.executes(ctx -> openUi(ctx, 0))
@@ -130,6 +130,11 @@ public final class ImportCommands {
 				ServerPlayer player = requirePlayer(ctx.getSource());
 				MinecraftServer server = ctx.getSource().getServer();
 
+				if (!name.rhythm_axe_mod.AdminCheck.isAdmin(player)) {
+					tell(player, "只有管理员可以导入存档", 0xFF5555);
+					return 0;
+				}
+
 				// 并发槽位：同一时间只允许一位玩家导入
 				String holder = currentOwner(server);
 				if (holder != null && !holder.equals(ownerKey(player))) {
@@ -151,6 +156,10 @@ public final class ImportCommands {
 			String selection) throws CommandSyntaxException {
 		CommandSourceStack source = ctx.getSource();
 		ServerPlayer player = requirePlayer(source);
+		if (!name.rhythm_axe_mod.AdminCheck.isAdmin(player)) {
+			tell(player, "只有管理员可以导入存档", 0xFF5555);
+			return 0;
+		}
 		MinecraftServer server = source.getServer();
 		Path only = pathArg == null ? null : Path.of(pathArg);
 
@@ -182,6 +191,10 @@ public final class ImportCommands {
 		ServerPlayer player = requirePlayer(source);
 		MinecraftServer server = source.getServer();
 
+		if (!name.rhythm_axe_mod.AdminCheck.isAdmin(player)) {
+			tell(player, "只有管理员可以导入存档", 0xFF5555);
+			return 0;
+		}
 		if (!isOwner(server, player)) {
 			tell(player, "这次导入是由另一位玩家发起的，请自己点【💾导入成绩】重新开始", 0xFFAA00);
 			return 0;
@@ -205,6 +218,10 @@ public final class ImportCommands {
 		ServerPlayer player = requirePlayer(source);
 		MinecraftServer server = source.getServer();
 
+		if (!name.rhythm_axe_mod.AdminCheck.isAdmin(player)) {
+			tell(player, "只有管理员可以导入存档", 0xFF5555);
+			return 0;
+		}
 		if (!isOwner(server, player)) {
 			tell(player, "这次导入是由另一位玩家发起的，请自己点【💾导入成绩】重新开始", 0xFFAA00);
 			return 0;

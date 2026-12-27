@@ -70,3 +70,17 @@ java {
 	sourceCompatibility = JavaVersion.VERSION_25
 	targetCompatibility = JavaVersion.VERSION_25
 }
+
+tasks.register('timingCheck', JavaExec) {
+    dependsOn classes
+    classpath = sourceSets.main.output
+    mainClass = file('checks/TimingCheck.java').absolutePath
+}
+tasks.named('check') { dependsOn 'timingCheck' }
+
+tasks.register('timingDataCheck', JavaExec) {
+    dependsOn classes
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = file('checks/name/rhythm_axe_mod/music/TimingDataCheck.java').absolutePath
+}
+tasks.named('check') { dependsOn 'timingDataCheck' }

@@ -62,3 +62,8 @@ compile_sel.log
 dev_client.ps1
 scripts/
 QWEN.md
+
+# 本地运行时产物（存档备份 / 日志 / 临时备份）
+backups/
+logs/
+*.bak

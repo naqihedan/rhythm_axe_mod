@@ -1,6 +1,10 @@
 package name.rhythm_axe_mod.music;
 
 import java.util.Optional;
+import java.util.ArrayList;
+import name.rhythm_axe_mod.TickrateState;
+import name.rhythm_axe_mod.TickrateSync;
+import name.rhythm_axe_mod.mixin.MinecraftServerAccessor;
 
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.nbt.CompoundTag;
@@ -56,7 +60,7 @@ public final class MusicTime {
 						tps = map == null ? Optional.empty() : map.getList("timing_points");
 					}
 					if (tps.isPresent() && !tps.get().isEmpty()) {
-						double ms = piecewise(tps.get(), startTick);
+						double ms = piecewise(tps.get(), startTick, mapMusicOffsetMs(server));
 						if (ms >= 0) {
 							return new Result((int) Math.min(ms, MAX_MS), true);
 						}
@@ -271,7 +275,7 @@ public final class MusicTime {
 			if (runtime != null) {
 				Optional<ListTag> tps = runtime.getList("timing_points");
 				if (tps.isPresent() && !tps.get().isEmpty()) {
-					double ms = piecewise(tps.get(), tick);
+					double ms = piecewise(tps.get(), tick, mapMusicOffsetMs(server));
 					if (ms >= 0) {
 						return ms;
 					}
@@ -307,9 +311,9 @@ public final class MusicTime {
 	 * 用调用方**自己缓存**的时间点列表做分段换算（避免每刻重读 storage：{@code getList} 是深拷贝）。
 	 * tps 为空/异常时回退 {@code tick × fallbackMsPerTick}。
 	 */
-	public static double msAtTick(ListTag tps, int tick, double fallbackMsPerTick) {
+	public static double msAtTick(ListTag tps, int tick, double fallbackMsPerTick, int offset) {
 		if (tps != null && !tps.isEmpty()) {
-			double ms = piecewise(tps, tick);
+			double ms = piecewise(tps, tick, offset);
 			if (ms >= 0) {
 				return ms;
 			}
@@ -335,7 +339,7 @@ public final class MusicTime {
 					}
 				}
 				if (tps.isPresent() && !tps.get().isEmpty()) {
-					double ms = piecewise(tps.get(), tick);
+					double ms = piecewise(tps.get(), tick, mapMusicOffsetMs(server));
 					if (ms >= 0) {
 						return ms;
 					}
@@ -362,36 +366,53 @@ public final class MusicTime {
 		return snapshot.getList("timing_points");
 	}
 
-	/**
-	 * 分段换算：时间点 (time,bpm,tpb) 从 time 起生效"每刻 = 60000/(bpm×tpb) 毫秒"，
-	 * 逐段累加至 tick；tick 超出最后时间点则按最后一段延续。
-	 * 数据异常（bpm/tpb 非法）返回 -1，由调用方回退 mspt。
-	 */
-	private static double piecewise(ListTag tps, int tick) {
-		if (tick <= 0) {
-			return 0;
-		}
-		double ms = 0;
-		int n = tps.size();
-		for (int i = 0; i < n; i++) {
-			CompoundTag tp = tps.getCompoundOrEmpty(i);
-			long time = tp.getLongOr("time", 0L);
-			double bpm = tp.getDoubleOr("bpm", 0.0);
-			int tpb = tp.getIntOr("tpb", 0);
-			if (bpm <= 0 || tpb <= 0) {
-				return -1;
-			}
-			double msp = 60000.0 / (bpm * tpb);
-			if (tick <= time) {
-				break; // tick 早于首个时间点（格式保证首个 time=0）
-			}
-			long segEnd = (i + 1 < n) ? tps.getCompoundOrEmpty(i + 1).getLongOr("time", 0L) : Long.MAX_VALUE;
-			long end = Math.min((long) tick, segEnd);
-			ms += (end - time) * msp;
-			if (tick <= segEnd) {
-				break;
-			}
-		}
-		return ms;
-	}
+    // CommandStorage 的 NBT 可原地修改，缓存独立快照，避免相同游标下撤销/替换读到旧值。
+    private static ListTag cached;
+    private static int cachedOffset;
+    private static TimingGrid grid;
+
+    public static synchronized TimingGrid timeline(ListTag list, int offset) {
+        if (list == null || list.isEmpty()) return null;
+        if (offset == cachedOffset && list.equals(cached)) return grid;
+        var points = TimingData.read(list, offset);
+        cached = list.copy();
+        cachedOffset = offset;
+        try {
+            grid = new TimingGrid(points);
+        } catch (IllegalArgumentException e) {
+            name.rhythm_axe_mod.RhythmAxeMod.LOGGER.warn("时间轴无效，回退原始 BPM：{}", e.getMessage());
+            grid = null;
+            var plain = points.stream().map(p -> TimingGrid.Point.plain(p.tick(), p.bpm(), p.tpb())).toList();
+            try { grid = new TimingGrid(plain); } catch (IllegalArgumentException ignored) {}
+        }
+        return grid;
+    }
+
+    private static double piecewise(ListTag list, int tick, int offset) {
+        TimingGrid g = timeline(list, offset);
+        return g == null ? -1 : g.millis(Math.max(0, tick));
+    }
+
+    /** 数据包推进播放头后，仅在实际刻速改变时更新服务端和客户端。 */
+    public static void applyTiming(MinecraftServer server) {
+        CompoundTag editor = server.getCommandStorage().get(EDITOR_STORAGE);
+        boolean editing = editor.getBooleanOr("active", false);
+        if (editing && !editor.getBooleanOr("playing", false)) return;
+        int tick = editing ? editorPlayheadTick(server) : playTick(server);
+        if (tick < 0) return;
+        var points = editing ? workingCopyTimingPoints(editor)
+                : server.getCommandStorage().get(RUNTIME_STORAGE).getList("timing_points");
+        TimingGrid g = timeline(points.orElse(null), mapMusicOffsetMs(server));
+        if (g == null || !g.corrected()) return;
+        double speed = editing ? editor.getDoubleOr("play_speed", 1) : 1;
+        float rate = (float) (1000 * speed / g.mspt(tick));
+        var manager = server.tickRateManager();
+        if (!(rate >= 1 && rate <= 1000) || Math.abs(manager.tickrate() - rate) < 0.00001f) return;
+        long before = manager.nanosecondsPerTick();
+        manager.setTickRate(rate);
+        var clock = (MinecraftServerAccessor) server;
+        clock.setNextTickTimeNanos(clock.getNextTickTimeNanos() + manager.nanosecondsPerTick() - before);
+        TickrateState.setClientTickRate(rate);
+        TickrateSync.broadcast(server, rate);
+    }
 }

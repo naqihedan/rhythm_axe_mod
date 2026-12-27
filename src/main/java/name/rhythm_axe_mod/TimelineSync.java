@@ -151,9 +151,9 @@ public final class TimelineSync {
 						cachedHasEndTime = tpsSnap.contains("end_time");
 					}
 					double msPerTickNow = server.tickRateManager().millisecondsPerTick();
-					headMs = msToInt(MusicTime.msAtTick(cachedTimingPoints, playhead, msPerTickNow));
+					headMs = msToInt(MusicTime.msAtTick(cachedTimingPoints, playhead, msPerTickNow, MusicTime.mapMusicOffsetMs(server)));
 					endMs = cachedHasEndTime
-							? msToInt(MusicTime.msAtTick(cachedTimingPoints, cachedEndTime, msPerTickNow)) : -1;
+							? msToInt(MusicTime.msAtTick(cachedTimingPoints, cachedEndTime, msPerTickNow, MusicTime.mapMusicOffsetMs(server))) : -1;
 					writeRuntime(storage, headMs, endMs);
 				} catch (Exception ignored) {
 					// 读取异常 → headMs/endMs 保持 -1，客户端退化为不显示具体位置
@@ -395,12 +395,14 @@ public final class TimelineSync {
 			boolean recordSet = editor.contains("record_head");
 			int recordHead = editor.getIntOr("record_head", 0);
 
-			return new ShowPayload(
+			var grid = MusicTime.timeline(snapshot.getList("timing_points").orElse(null), snapshot.getIntOr("music_offset", 0));
+            float step = grid == null ? 60000f / (timing.bpm * timing.tpb) : (float) grid.mspt(playhead);
+            return new ShowPayload(
 					playhead, playing,
 					rangeIn != NO_TIME, rangeIn, rangeOut != NO_TIME, rangeOut,
 					recordSet, recordHead,
 					windowLen,
-					timing.bpm, timing.bpb, timing.tpb,
+					timing.bpm, timing.bpb, timing.tpb, step,
 					playSpeed, noteSpeed, unsavedDisplay, unsavedCapped,
 					snapshot.contains("end_time"), snapshot.getIntOr("end_time", 0),
 					headMs, endMs,
@@ -413,7 +415,7 @@ public final class TimelineSync {
 					false, NO_TIME, false, NO_TIME,
 					false, 0,
 					windowLen,
-					150.0f, 4, 8, 1.0f, noteSpeed, unsavedDisplay, unsavedCapped,
+					150.0f, 4, 8, 50f, 1.0f, noteSpeed, unsavedDisplay, unsavedCapped,
 					false, 0, headMs, endMs, "", "",
 					List.of(), List.of(), List.of());
 		}
@@ -530,7 +532,7 @@ public final class TimelineSync {
 			int bpb = tp.getIntOr("bpb", 4);
 			int key = Math.round(bpm * tpb * 1000.0f);
 			// 谱面第一个时间点恒为红色（起点），后续按 BPM 是否变化判定红/绿
-			boolean red = (i == 0) || (prevTpsKey != Integer.MIN_VALUE && key != prevTpsKey);
+			boolean red = tp.contains("music_time") || tp.getDoubleOr("remainder_ms",0) > 0 || tp.contains("duration_ms") || (i == 0) || (prevTpsKey != Integer.MIN_VALUE && key != prevTpsKey);
 			prevTpsKey = key;
 			if (time <= playhead) {
 				cur = tp; // 播放头所在时间点
@@ -542,7 +544,7 @@ public final class TimelineSync {
 				break; // 已排序：超出窗口即止
 			}
 			if (i >= beginIdx) {
-				list.add(new TimingEntry(time, bpm, tpb, bpb, red));
+				list.add(new TimingEntry(time, bpm, tpb, bpb, red, tp.getBooleanOr("skip_bar", false)));
 			}
 		}
 		return new TimingBundle(

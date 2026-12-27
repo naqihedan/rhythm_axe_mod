@@ -1,7 +1,7 @@
 # Rhythm Axe Mod
 
 节奏地图的必备前置模组，**并非数据包的一部分**
-> waring：100% AI generate
+> 本模组由AI编写
 
 /rhythm_axe_mod 游戏内帮助指令
 
@@ -127,6 +127,29 @@
 
 在游戏中输入 `/rhythm_axe_mod` 可查看详细帮助。
 
+#### 时间点指令（`/rhythm_axe_mod timing`）
+
+编辑器专用的内部命令（权限 2），由数据包函数调用，正常不手敲；都读写 `storage rhythm_axe:maps.editor` 的当前工作副本，成功返回 1，校验失败时聊天回 `[时间点] …` 并返回 0。
+
+```plain
+/rhythm_axe_mod timing prepare   # 校验草稿和相邻边界并规范化定位字段
+/rhythm_axe_mod timing migrate   # 在编辑工作副本中把旧余数或旧锚点还原为右端绝对时间
+/rhythm_axe_mod timing shift     # 在提交快照前重新求解锚点、音符、事件和结束刻
+/rhythm_axe_mod timing abs       # 预览求解后的刻和音频时间，写入 editing.abs_ms 与 editing.abs_text
+```
+
+规则见数据包文档 `节奏地图开发文档/时间点.md`，调用位置见 `工具组件.md`。
+#### 管理员判定（`/rhythm_axe_mod admin`）
+
+数据包需要「玩家是否 OP」时用的内部命令，无权限门槛、不输出聊天，返回 `1` = 管理员（权限等级 ≥ 3，即 `/op` 级；单人开作弊的存档主也算）/ `0` = 普通玩家。
+
+```mcfunction
+scoreboard players set #is_admin menu 0
+execute store result score #is_admin menu run rhythm_axe_mod admin
+```
+
+用在【＋新建谱面】与【💾导入成绩】的守卫上（见数据包 `utilization/check_admin`）。
+
 #### 🎮 可视化时间轴（编辑器 HUD 覆盖层）
 
 编辑器打开时，屏幕顶部居中会叠加一个**黑色半透明矩形时间轴**（由 mod 的客户端 HUD 渲染，非世界内实体）。纯显示、无交互，用于直观查看谱面节奏与物件分布。
@@ -177,7 +200,7 @@
 /rhythm_axe_mod import apply merge|overwrite [others] [selection]
 ```
 
-游戏内主入口是**谱面总表操作行的【💾导入成绩】**（`menu_click 11906`），非 OP 玩家也能点。
+游戏内主入口是**谱面总表操作行的【💾导入成绩】**（`menu_click 11906`），仅管理员（权限等级 ≥ 3）可用。
 
 **界面**（mod 自绘，仿 osu!lazer 的导入文件界面；不用原版 dialog —— 原版正文不能滚动、
 没有真正的复选框组、没有输入框）：
@@ -211,10 +234,24 @@
 | 保留 | 两种方式都只处理旧存档已有的条目，当前存档独有成绩不会被删 |
 | 多个源 | 先内部取最高再合并 |
 
-> 权限：`/rhythm_axe_mod import` 为**权限 0**（界面按钮以玩家权限执行，非 OP 必须能用）。
+> 权限：**仅管理员**（`permissions().hasPermission(Permissions.COMMANDS_ADMIN)`，权限等级 ≥ 3；单人开作弊的存档主也算）。命令节点本身不设门槛，由 `AdminCheck` 在每个入口（`openUi` / `runPreview` / `runModeChoice` / `runApply`）与界面网络包（`ImportServerHandler.handleBrowse` / `handleApply`）里判定，非管理员提示「只有管理员可以导入存档」并拒绝。
 > 风险可控：只读存档文件 + 写 `scores`，有并发槽位。
 >
 > 扩展：mod 侧按 `ImportSection` 注册数据类型；将来的货币 / 藏品 / 自制谱各注册一个即可，界面与流程零改动。
+
+#### 📥 osu! 内容导入（★ 2026-12-25）
+
+在本地单人世界运行客户端命令 `/osu_import`，打开自绘界面导入 osu! 谱面（`.osz` 或 `.osu`）：
+
+- 拖入文件或粘贴路径 →【读取】；用【上个】【下个】切换难度；确认 ID 与是否导入音频后点【确认导入】。
+- 只写入时间点与谱面元数据（标题、曲师、原作者 `osu_creator`、难度 `osu_version`、音乐文件、`music_offset`、预览、结束刻），不写音符、事件和成绩。
+- 默认 TPB 0 逐段自动。只在选档时归一化 BPM，存档保留原 BPM 和 BPB。舒适区 18～32 TPS，理想 24，警戒 40，实际 6 TPB 加 4 分。预览中可逐行加减、跨页多选、扩选同 BPM、批量指定或恢复推荐。补偿 -2，容差 2 ms。
+- 音频：Vorbis OGG 直接复制，其他格式用 FFmpeg 转码（`config/rhythm_axe_mod/ffmpeg.exe` → `%APPDATA%` 下 imageio_ffmpeg → PATH 的 `ffmpeg`），写入资源包 `rhythm_axe 节奏地图资源包` 的 `assets/rhythm_axe/sounds/<id>.ogg` 并在 `sounds.json` 登记。
+- ID 占用判据 = `rhythm_axe:maps.<id>` 含 `id` 键（与数据包 `editor/open` / `start_of_game` / `index_sync` 一致）；删进回收站后同 ID 可重新导入，残留的同名音频文件（删谱面不删音频）在导入时直接覆盖。
+
+普通点以游戏刻定位。锚点写 music_time 与 compensation，导入时容差内按自然刻接续。服务端和客户端需同步更新。
+
+完整规则（osu 读取口径、TPB/补偿计算公式、换算公式、兜底与示例）见数据包文档 `节奏地图开发文档/osu导入与时间锚点.md`。
 
 ### 📦 需求
 
