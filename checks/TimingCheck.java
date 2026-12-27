@@ -37,6 +37,11 @@ class TimingCheck {
             equal(grid.millis(13+y),808);
             equal(grid.mspt(10),(3*p.step()+p.remainder())/(3+y));
         }
+        for (int bpm : new int[]{70,106,110,175,260,290}) {
+            var red = new OsuFile.Red(0,Math.nextUp(60000.0 / bpm),4,false);
+            if (red.bpm()!=bpm) throw new AssertionError(red.bpm());
+        }
+        equal(new OsuFile.Red(0,60000.0/105.999,4,false).bpm(),105.999);
         var snap = new OsuFile(null,"","","","","","","",0,
                 List.of(new OsuFile.Red(400,400,4,false),new OsuFile.Red(1401,400,4,false),
                         new OsuFile.Red(2402,400,4,false),new OsuFile.Red(3403,400,4,false)));

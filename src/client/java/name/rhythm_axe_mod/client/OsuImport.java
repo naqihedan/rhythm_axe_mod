@@ -75,7 +75,7 @@ public final class OsuImport {
                 p.putDouble("music_time", row.red().ms());
                 p.putInt("compensation", row.policy());
             }
-            p.putDouble("bpm", 60000 / row.red().beat());
+            p.putDouble("bpm", row.red().bpm());
             p.putInt("tpb", row.tpb());
             p.putInt("bpb", row.red().meter());
             p.putBoolean("skip_bar", row.red().skip());

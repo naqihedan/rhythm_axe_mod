@@ -9,7 +9,14 @@ import java.util.zip.*;
 /** 仅读取用户指定的本地谱面，压缩包内的名称绝不作为输出路径。 */
 public record OsuFile(Path source, String entry, String title, String roman, String artist,
                       String creator, String difficulty, String audio, int preview, List<Red> lines) {
-    public record Red(double ms, double beat, int meter, boolean skip) {}
+    public record Red(double ms, double beat, int meter, boolean skip) {
+        public double bpm() {
+            double value = 60000 / beat;
+            // 仅消除毫秒倒数换算产生的整数尾差，保留真实的小数 BPM。
+            double rounded = Math.rint(value);
+            return Math.abs(value-rounded) < 1e-9 ? rounded : value;
+        }
+    }
     public record Segment(int tick, Red red, int tpb, TimingGrid.Point point, boolean anchored, double actualMs, int policy) {}
     public record Chart(int offset, List<Segment> segments, TimingGrid grid) {}
     private static final int TEXT_LIMIT = 16 << 20;
@@ -104,8 +111,8 @@ public record OsuFile(Path source, String entry, String title, String roman, Str
         public static final Speed DEFAULT = new Speed(18,24,32,40,4);
         public Speed {
             if (min<1 || min>ideal || ideal>max || max>warning || warning>1000)
-                throw new IllegalArgumentException("TPS 须满足 1 ≤ 下限 ≤ 理想 ≤ 上限 ≤ 警戒 ≤ 1000");
-            if (penalty<0 || penalty>1000) throw new IllegalArgumentException("6 TPB 惩罚范围 0～1000");
+                throw new IllegalArgumentException("每秒刻数应满足 1 ≤ 最低 ≤ 目标 ≤ 最高 ≤ 警戒 ≤ 1000");
+            if (penalty<0 || penalty>1000) throw new IllegalArgumentException("少用每拍 6 刻的强度可填 0～1000");
         }
 
         public int band(double tps) {
@@ -136,7 +143,7 @@ public record OsuFile(Path source, String entry, String title, String roman, Str
                     bestBand = rank;
                 }
             }
-            if (best == 0) throw new IllegalArgumentException("无法折算为整数 TPB，请手动指定 TPB");
+            if (best == 0) throw new IllegalArgumentException("无法折算为整数 TPB，请手动填写每拍刻数");
             return best;
         }
     }
@@ -155,7 +162,7 @@ public record OsuFile(Path source, String entry, String title, String roman, Str
                        Map<Integer,Integer> overrides) {
         if (fixed < 0 || fixed > 256 || compensation < -2 || compensation > 1000000
                 || !(tolerance >= 0 && tolerance <= 100))
-            throw new IllegalArgumentException("请检查 TPB、补偿或容差");
+            throw new IllegalArgumentException("请检查每拍刻数、时间补偿和允许误差");
         for (var entry : overrides.entrySet())
             if (entry.getKey()<0 || entry.getKey()>lines.size() || entry.getValue()<0 || entry.getValue()>256)
                 throw new IllegalArgumentException("区间或 TPB 越界");
@@ -171,7 +178,7 @@ public record OsuFile(Path source, String entry, String title, String roman, Str
                     : lines.get(i);
             int tpb = overrides.getOrDefault(i+1,fixed);
             if (tpb == 0) tpb = speed.recommend(r.beat,normalize);
-            var point = TimingGrid.Point.plain(tick, 60000 / r.beat, tpb);
+            var point = TimingGrid.Point.plain(tick, r.bpm(), tpb);
             if (!(point.step() >= 1 && point.step() <= 1000))
                 throw new IllegalArgumentException("每刻时长超界 " + r.ms);
             TimingGrid.Span span = null;

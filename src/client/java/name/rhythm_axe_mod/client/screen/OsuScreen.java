@@ -7,6 +7,7 @@ import java.util.Set;
 import java.util.HashSet;
 import java.util.HashMap;
 import net.minecraft.client.input.MouseButtonEvent;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.gui.components.Tooltip;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -22,13 +23,23 @@ import net.minecraft.network.chat.Component;
 public final class OsuScreen extends Screen {
     private static final int FIELD_Y=94, TABLE_TOP=126, ROW_H=16, FOOTER=66;
     private static final int ACCENT=0xff65dfd0, MUTED=0xffa7b8ca, TEXT=0xfff1f5fa, GOLD=0xffffcf78;
-    private static final String[] BASIC={"TPB 0自动","理想TPS","选档归一","补偿","容差ms"};
-    private static final String[] SPEED={"下限","理想","上限","警戒","6惩罚"};
+    private static final String[] BASIC={"每拍刻数","目标每秒刻数","倍速换算","时间补偿","允许误差(ms)"};
+    private static final String[] SPEED={"推荐最低速度","目标每秒刻数","推荐最高速度","高速警戒值","少用每拍6刻"};
     private record Config(int tpb, OsuFile.Speed speed, boolean normalize, int compensation, double tolerance) {}
     private final Map<Integer,Map<Integer,Integer>> byDifficulty = new HashMap<>();
     private final Set<Integer> selected = new HashSet<>();
     private EditBox minBox,maxBox,warningBox,penaltyBox,batchBox;
     private Button normalButton,settingsButton;
+    private static final String[] BASIC_SHORT={"每拍刻数","目标TPS","倍速换算","时间补偿","误差ms"};
+    private static final String[] SPEED_SHORT={"最低TPS","目标TPS","最高TPS","警戒TPS","少用6刻"};
+    private static final String[] COMP_NAMES={"自动","均摊","单刻","自定"};
+    private static final String[] COMP_HINTS={
+            "自动分配时间差，最多调整末尾 4 刻。点击切换。",
+            "整段平均分配时间差。点击切换。",
+            "把剩余时间单独分给最后一刻。点击切换。",
+            "填写末尾参与调整的刻数。点左侧箭头回到自动。"};
+    private Button compMode,compBack;
+    private int compIndex;
     private boolean tuning;
     private int slot;
     private Map<Integer,Integer> edits() {
@@ -81,7 +92,11 @@ public final class OsuScreen extends Screen {
     }
 
     private void showSettings() {
-        tpbBox.visible=normalButton.visible=compBox.visible=tolBox.visible=!tuning;
+        tpbBox.visible=normalButton.visible=tolBox.visible=!tuning;
+        compBox.visible=compBack.visible=!tuning && compIndex==3;
+        compMode.visible=!tuning && compIndex!=3;
+        compMode.setMessage(Component.literal(COMP_NAMES[compIndex]));
+        compMode.setTooltip(Tooltip.create(Component.literal(COMP_HINTS[compIndex])));
         minBox.visible=maxBox.visible=warningBox.visible=penaltyBox.visible=tuning;
         settingsButton.setMessage(Component.literal(tuning ? "返回参数" : "速度设置"));
         setFocused(null);
@@ -100,35 +115,42 @@ public final class OsuScreen extends Screen {
         }).bounds(x+w-70,60,70,18).build());
         slot=(w-56)/5;
         var defaults=OsuFile.Speed.DEFAULT;
-        tpbBox=parameter(tpbBox,0,0,"0 逐段推荐，1～256 固定。行内修改优先。");
-        tpsBox=parameter(tpsBox,1,defaults.ideal(),"推荐速度尽量接近此值。");
+        tpbBox=parameter(tpbBox,0,0,"填 0 让游戏逐段推荐。填 8 就把每一拍分成 8 刻，可填 1～256。");
+        tpsBox=parameter(tpsBox,1,defaults.ideal(),"希望游戏每秒运行多少刻。数值越大，通常每拍分得越细。");
         normalButton=addRenderableWidget(Button.builder(Component.literal(normalize ? "开" : "关"), b->{
             if (!busy) { normalize=!normalize; b.setMessage(Component.literal(normalize ? "开" : "关")); }
         }).bounds(x+2*slot,FIELD_Y,slot-4,18).build());
-        normalButton.setTooltip(Tooltip.create(Component.literal("仅选档时归一化，保留原始 BPM 和拍号。")));
-        compBox=parameter(compBox,3,-2,"-2 自动，-1 均摊，0 单刻，正数指定补偿刻数。");
-        tolBox=parameter(tolBox,4,2,"与源红线的误差不超过该值时自然接续。");
-        minBox=parameter(minBox,0,defaults.min(),"舒适区下限，低于此值标黄。");
-        maxBox=parameter(maxBox,2,defaults.max(),"舒适区上限，超过此值标黄。");
-        warningBox=parameter(warningBox,3,defaults.warning(),"超过此值标红，自动选档最后考虑。");
-        penaltyBox=parameter(penaltyBox,4,defaults.penalty(),"实际 6 TPB 的额外分数，越大越少选用。");
+        normalButton.setTooltip(Tooltip.create(Component.literal("推荐时把过慢或过快的 BPM 翻倍或减半，保存时保留原 BPM 和拍号。")));
+        int cx=x+3*slot;
+        compMode=button(cx,FIELD_Y,slot-4,"自动",()->{compIndex=(compIndex+1)%4;showSettings();});
+        compBack=button(cx,FIELD_Y,15,"<",()->{compIndex=0;showSettings();});
+        compBack.setTooltip(Tooltip.create(Component.literal("恢复自动分配时间差")));
+        compBox=field(cx+17,FIELD_Y,slot-21,compBox==null?"4":text(compBox));
+        compBox.setTooltip(Tooltip.create(Component.literal(COMP_HINTS[3])));
+        tolBox=parameter(tolBox,4,2,"填 2 表示相差不超过 2 毫秒时，直接对齐最近的游戏刻。");
+        minBox=parameter(minBox,0,defaults.min(),"低于这个每秒刻数时标黄，优先推荐更快的速度。");
+        maxBox=parameter(maxBox,2,defaults.max(),"超过这个每秒刻数时标黄，优先推荐更慢的速度。");
+        warningBox=parameter(warningBox,3,defaults.warning(),"每秒刻数超过这个值会标红，可能影响性能。");
+        penaltyBox=parameter(penaltyBox,4,defaults.penalty(),"每拍 6 刻无法均分成四份。数值越大，越少推荐 6 刻。填 0 取消偏好。");
         settingsButton=button(x+5*slot,FIELD_Y,w-5*slot,"速度设置",()->{tuning=!tuning;showSettings();});
         showSettings();
         int y=height-FOOTER+2;
         button(x,y,46,"同BPM",this::expand).setTooltip(Tooltip.create(Component.literal("追加选中所有与所选行同 BPM 的段，包括其他页。")));
-        button(x+48,y,36,"清选",selected::clear);
-        batchBox=field(x+88,y,36,batchBox==null?"8":text(batchBox));
-        batchBox.setTooltip(Tooltip.create(Component.literal("填写原拍 TPB（1～256），再点应用。")));
-        button(x+126,y,40,"应用",()->{
+        button(x+48,y,36,"清选",()->{selected.clear();status="已取消选择";})
+                .setTooltip(Tooltip.create(Component.literal("取消所有行的选中状态，保留已修改的刻数。")));
+        int shift=w>=355?48:0;
+        batchBox=field(x+88+shift,y,36,batchBox==null?"8":text(batchBox));
+        batchBox.setTooltip(Tooltip.create(Component.literal("选中要修改的行，填 8 就把每拍分成 8 刻。可填 1～256，点【应用】生效。")));
+        button(x+126+shift,y,40,"应用",()->{
             try {
-                int value=intValue(batchBox,"批量 TPB");
-                if (value<1 || value>256) throw new IllegalArgumentException("批量 TPB 范围 1～256");
+                int value=intValue(batchBox,"每拍刻数");
+                if (value<1 || value>256) throw new IllegalArgumentException("每拍刻数 范围 1～256");
                 change(selected,value);
             } catch (IllegalArgumentException ex) {status=ex.getMessage();}
         });
-        button(x+169,y,54,"恢复推荐",()->change(selected,0));
-        button(x+226,y,Math.min(68,w-226),"清除覆盖",()->change(Set.of(),-1))
-                .setTooltip(Tooltip.create(Component.literal("清除当前难度全部行内修改，重新按上方参数计算。")));
+        button(x+169+shift,y,54,"恢复推荐",()->change(selected,0));
+        button(x+226+shift,y,Math.min(68,w-226-shift),"全部重置",()->change(Set.of(),-1))
+                .setTooltip(Tooltip.create(Component.literal("撤销当前难度所有逐行修改，重新按上方参数计算。")));
         button(x,height-23,38,"上页",()->page=Math.max(0,page-1));
         button(x+40,height-23,38,"下页",()->page++);
         button(x+w-126,height-23,74,"确认导入",this::save);
@@ -180,11 +202,11 @@ public final class OsuScreen extends Screen {
 
     private Config config() {
         var speed=new OsuFile.Speed(intValue(minBox,"下限"),intValue(tpsBox,"理想 TPS"),
-                intValue(maxBox,"上限"),intValue(warningBox,"警戒"),intValue(penaltyBox,"6 TPB 惩罚"));
+                intValue(maxBox,"上限"),intValue(warningBox,"警戒"),intValue(penaltyBox,"少用每拍6刻"));
         double tolerance;
         try { tolerance=Double.parseDouble(text(tolBox).strip()); }
         catch (NumberFormatException ex) { throw new IllegalArgumentException("请填写容差毫秒数"); }
-        return new Config(intValue(tpbBox,"TPB"),speed,normalize,intValue(compBox,"补偿"),tolerance);
+        return new Config(intValue(tpbBox,"每拍刻数"),speed,normalize,compIndex==3 ? intValue(compBox,"末尾补偿刻数") : compIndex-2,tolerance);
     }
 
     private void expand() {
@@ -211,7 +233,7 @@ public final class OsuScreen extends Screen {
             cachedChart=result;
             lastConfig=cfg;
             lastFile=file;
-            status=value<0 ? "已清除当前难度的所有覆盖" : "已重算 "+indices.size()+" 段及后续时间轴";
+            status=value<0 ? "已恢复当前难度的全曲设置" : "已重算 "+indices.size()+" 段及后续时间轴";
         } catch (RuntimeException ex) {status=ex.getMessage();}
     }
 
@@ -277,10 +299,10 @@ public final class OsuScreen extends Screen {
     }
 
     @Override public boolean mouseClicked(MouseButtonEvent event,boolean twice) {
-        if (super.mouseClicked(event,twice)) return true;
-        if (busy || files.isEmpty() || event.button()!=0) return false;
-        int index=rowAt(event.x(),event.y());
-        if (index<0) return false;
+        // 26.3 的鼠标键使用 InputConstants，左键编号为 1。
+        int index=busy || files.isEmpty() || event.button()!=InputConstants.MOUSE_BUTTON_LEFT
+                ? -1 : rowAt(event.x(),event.y());
+        if (index<0) return super.mouseClicked(event,twice);
         setFocused(null);
         try {
             var row=chart(files.get(difficulty)).segments().get(index);
@@ -288,9 +310,12 @@ public final class OsuScreen extends Screen {
             if (local>=0 && local<TPB_WIDTH) {
                 int delta=local<19 ? -1 : local>=TPB_WIDTH-19 ? 1 : 0;
                 int value=row.tpb()+delta;
-                if (value<1 || value>256) status="TPB 范围 1～256";
+                if (value<1 || value>256) status="每拍刻数范围 1～256";
                 else change(Set.of(index),delta==0?0:value);
-            } else if (!selected.add(index)) selected.remove(index);
+            } else {
+                if (!selected.add(index)) selected.remove(index);
+                status=selected.isEmpty() ? "已取消选择" : "已选 "+selected.size()+" 段，输入每拍刻数后点【应用】";
+            }
         } catch (RuntimeException ex) {status=ex.getMessage();}
         return true;
     }
@@ -320,8 +345,8 @@ public final class OsuScreen extends Screen {
         label(g,"源 ms",source,y+3,ACCENT);
         label(g,"刻",tick,y+3,ACCENT);
         label(g,"BPM",bpm,y+3,ACCENT);
-        label(g,"TPB",tp+22,y+3,ACCENT);
-        label(g,"TPS",rate,y+3,ACCENT);
+        label(g,"每拍刻数",tp+10,y+3,ACCENT);
+        label(g,"刻/秒",rate,y+3,ACCENT);
         label(g,"定位",mode,y+3,ACCENT);
         if (wide) label(g,"实际 ms",actual,y+3,ACCENT);
         if (w>=490) label(g,"小节线",bar,y+3,ACCENT);
@@ -332,12 +357,13 @@ public final class OsuScreen extends Screen {
             var row=rows.get(index);
             boolean on=selected.contains(index);
             y+=ROW_H;
-            g.fill(x,y,x+w,y+ROW_H,on?0xff16484d:index==hovered?0xff243443:(i%2==0?0xff14202d:0xff1b2836));
+            g.fill(x,y,x+w,y+ROW_H,on?0xff155961:index==hovered?0xff243443:(i%2==0?0xff14202d:0xff1b2836));
             int ty=y+3;
+            if (on) g.fill(x,y,x+2,y+ROW_H,ACCENT);
             label(g,on?"[x]":"[ ]",x+1,ty,on?ACCENT:MUTED);
             line(g,index==0?"引子":(wide?"%.3f":"%.0f").formatted(row.red().ms()),source,ty,tick-source-2,TEXT);
             line(g,String.valueOf(row.tick()),tick,ty,bpm-tick-2,TEXT);
-            line(g,"%.3f".formatted(60000/row.red().beat()),bpm,ty,tp-bpm-1,TEXT);
+            line(g,"%.3f".formatted(row.red().bpm()),bpm,ty,tp-bpm-1,TEXT);
             boolean manual=changes.getOrDefault(index,0)>0;
             for (int side : new int[]{0,TPB_WIDTH-19}) {
                 int bx=tp+side;
@@ -349,27 +375,33 @@ public final class OsuScreen extends Screen {
             double tps=1000/row.point().step();
             int band=lastConfig.speed().band(tps);
             line(g,"%.2f".formatted(tps),rate,ty,mode-rate-1,band==2?0xffff7777:band==1?GOLD:TEXT);
-            label(g,row.anchored()?"锚点":"接续",mode,ty,row.anchored()?ACCENT:MUTED);
+            label(g,row.anchored()?"绝对":"相对",mode,ty,row.anchored()?ACCENT:MUTED);
             if (wide) line(g,"%.3f".formatted(row.actualMs()),actual,ty,(w>=490?bar:x+w)-actual-2,TEXT);
             if (w>=490) label(g,row.red().skip()?"跳过":"显示",bar,ty,row.red().skip()?MUTED:TEXT);
             if (index==hovered) {
                 var p=row.point();
                 String tail=p.duration()>0?"均摊":p.remainder()>0?"末尾 "+(p.tail()+p.extra())+" 刻补偿":"无补偿";
-                hint=mx>=tp && mx<tp+TPB_WIDTH ? (manual?"手动":changes.containsKey(index)||lastConfig.tpb()==0?"自动":"固定")
+                hint=mx>=mode && mx<actual ? (row.anchored()?"绝对：锁定音频时间，前段变速后仍对齐同一声音。":"相对：按游戏刻接续，音频时间随前段速度变化。")
+                        : mx>=tp && mx<tp+TPB_WIDTH ? (manual?"手动":changes.containsKey(index)||lastConfig.tpb()==0?"自动":"固定")
                         +" · − / + 调整本段，点数字恢复推荐"
                         : "源 %.3f → 实际 %.3f ms · %s · %s".formatted(row.red().ms(),row.actualMs(),tail,
                                 row.red().skip()?"跳过小节线":"显示小节线");
             }
         }
         line(g,"已选 "+selected.size()+" · "+(page+1)+"/"+pages+" 页",x+83,height-18,w-210,ACCENT);
-        line(g,hint!=null?hint:"点行多选 · 金色 TPB 为手动 · 黄色 TPS 超出舒适区，红色超过警戒",x,115,w,MUTED);
+        line(g,hint!=null?hint:"点行多选 · 金色为手动刻数 · 速度偏离推荐范围标黄，超速标红",x,115,w,MUTED);
     }
 
     @Override public void extractRenderState(GuiGraphicsExtractor g,int mx,int my,float dt) {
         g.fill(0,0,width,height,0xf00d1722);
         line(g,"导入 osu!   /   拖入 .osu 或 .osz 文件，或粘贴路径",x,3,w,ACCENT);
         label(g,"ID",x,65,MUTED);
-        for (int i=0;i<5;i++) line(g,(tuning?SPEED:BASIC)[i],x+i*slot,82,slot-1,ACCENT);
+        for (int i=0;i<5;i++) {
+            String label=(tuning?SPEED:BASIC)[i];
+            if (font.width(label)>slot-2) label=(tuning?SPEED_SHORT:BASIC_SHORT)[i];
+            line(g,label,x+i*slot,82,slot-1,ACCENT);
+        }
+        if (w>=355) label(g,"每拍刻数",x+88,height-FOOTER+6,ACCENT);
         if (!files.isEmpty()) {
             var file=files.get(difficulty);
             line(g,(difficulty+1)+"/"+files.size()+"  ["+file.difficulty()+"] "+file.title(),x+46,43,w-92,TEXT);
